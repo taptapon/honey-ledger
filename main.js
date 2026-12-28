@@ -195,24 +195,6 @@ function isAccountGroupingMode(x) {
 var UNTAGGED_GROUP_ID = "__untagged__";
 var UNRATED_GROUP_ID = "__unrated__";
 var byNameZh = (a, b) => a.name.localeCompare(b.name, "zh");
-function nestAccounts(accounts) {
-  const childrenOf = /* @__PURE__ */ new Map();
-  const top = [];
-  const ids = new Set(accounts.map((a) => a.id));
-  for (const a of accounts) {
-    if (a.parentAccountId && ids.has(a.parentAccountId)) {
-      const arr = childrenOf.get(a.parentAccountId);
-      if (arr) arr.push(a);
-      else childrenOf.set(a.parentAccountId, [a]);
-    } else {
-      top.push(a);
-    }
-  }
-  return top.sort(byNameZh).map((account) => ({
-    account,
-    children: (childrenOf.get(account.id) ?? []).sort(byNameZh)
-  }));
-}
 function mergedAccountBalance(parent, children, balances, rates, base) {
   const rateOf = (currency) => currency === base ? 1 : rates[currency]?.rate ?? 1;
   const parentRate = rateOf(parent.currency);
@@ -504,14 +486,14 @@ function formatCompactAmount(n, currency = "CNY", locale = "zh") {
   if (abs >= 1e3) return `${sign}${r1(abs / 1e3)}k`;
   return `${sign}${Math.round(abs)}`;
 }
-function formatAccountDisplayName(account, baseCurrency) {
+function formatAccountDisplayName(account, baseCurrency, opts) {
   const days = [
     account.billingDay != null ? `\u8D26${account.billingDay}` : void 0,
     account.repaymentDay != null ? `\u8FD8${account.repaymentDay}` : void 0
   ].filter(Boolean).join("/");
   const parts = [];
   if (days) parts.push(days);
-  if (account.currency.toUpperCase() !== baseCurrency.toUpperCase()) parts.push(account.currency);
+  if (!opts?.omitCurrency && account.currency.toUpperCase() !== baseCurrency.toUpperCase()) parts.push(account.currency);
   return parts.length ? `${account.name}\uFF08${parts.join("\xB7")}\uFF09` : account.name;
 }
 
@@ -741,6 +723,9 @@ function amountDisplayString(expr) {
   const r = evaluateAmount(expr);
   return r.ok ? formatAmountPlain(round2(r.value)) : "";
 }
+function sanitizeAmountPaste(text) {
+  return text.replace(/[\s，,￥¥$€£]/g, "");
+}
 function formatCalcPreview(expr) {
   const r = evaluateAmount(expr);
   return formatExpression(expr) + (r.ok && exprHasOperator(expr) ? ` = ${formatAmountPlain(round2(r.value))}` : "");
@@ -922,6 +907,30 @@ var ISO4217_CURRENCIES = /* @__PURE__ */ new Set([
 ]);
 function isValidCurrency(code) {
   return ISO4217_CURRENCIES.has(code.toUpperCase());
+}
+function diffRateTable(oldT, newT) {
+  const norm = (t2) => {
+    const m = /* @__PURE__ */ new Map();
+    for (const [k, v] of Object.entries(t2)) {
+      const c = k.trim().toUpperCase();
+      if (c) m.set(c, v);
+    }
+    return m;
+  };
+  const a = norm(oldT);
+  const b = norm(newT);
+  const changes = [];
+  for (const c of Array.from(/* @__PURE__ */ new Set([...a.keys(), ...b.keys()])).sort()) {
+    const o = a.get(c);
+    const n = b.get(c);
+    const same = o !== void 0 && n !== void 0 && o.rate === n.rate && o.asOf === n.asOf;
+    if (same) continue;
+    const ch = { currency: c };
+    if (o !== void 0) ch.old = o;
+    if (n !== void 0) ch.new = n;
+    changes.push(ch);
+  }
+  return changes;
 }
 function convertToBase(amount, from, base, rate) {
   if (from === base) return amount;
@@ -1590,8 +1599,41 @@ function rangeDateBounds(key, earliestData) {
   return { start: rangeStartDate(key, earliestData), end: todayDateInput() };
 }
 
+// ../../packages/core/src/backupScheduling.ts
+var MS_PER_DAY = 864e5;
+function shouldAutoBackup(input) {
+  if (!input.config.backupEnabled) return false;
+  if (input.lastBackupMs <= 0) return true;
+  const intervalMs = input.config.backupIntervalDays * MS_PER_DAY;
+  return input.nowMs - input.lastBackupMs > intervalMs;
+}
+function selectAutoBackupsToPrune(entries, keep) {
+  if (keep < 1) return [];
+  const autos = entries.filter((e) => e.name.startsWith("auto-"));
+  if (autos.length <= keep) return [];
+  const sorted = [...autos].sort((a, b) => b.mtime - a.mtime);
+  return sorted.slice(keep);
+}
+
 // ../../packages/core/src/rateClient.ts
 var DEFAULT_RATE_CONFIG = {};
+var DEFAULT_RATE_REFRESH_DAYS = 7;
+var RATE_REFRESH_DAYS_MIN = 1;
+var RATE_REFRESH_DAYS_MAX = 365;
+function normalizeRateRefreshDays(days) {
+  if (typeof days !== "number" || !Number.isFinite(days)) return DEFAULT_RATE_REFRESH_DAYS;
+  const n = Math.floor(days);
+  if (n < RATE_REFRESH_DAYS_MIN) return DEFAULT_RATE_REFRESH_DAYS;
+  return Math.min(n, RATE_REFRESH_DAYS_MAX);
+}
+function isRateRefreshDue(cfg, nowMs) {
+  if (!cfg.autoRefresh) return false;
+  if (!cfg.lastSuccess) return true;
+  const last = Date.parse(cfg.lastSuccess);
+  if (Number.isNaN(last)) return true;
+  const days = normalizeRateRefreshDays(cfg.refreshDays);
+  return nowMs - last >= days * MS_PER_DAY;
+}
 function parseRateResponse(json, base, asOfFallback) {
   if (!json || typeof json !== "object") return null;
   const obj = json;
@@ -2935,6 +2977,12 @@ function nextOccurrence(rule, asOfDate) {
   if (rule.endDate && !end) return null;
   const today = new Date(Date.UTC(asOfDate.getUTCFullYear(), asOfDate.getUTCMonth(), asOfDate.getUTCDate()));
   const lowerBound = today.getTime() >= start.getTime() ? today : start;
+  if (typeof rule.maxRuns === "number") {
+    if (rule.maxRuns <= 0) return null;
+    if (calculateRecurringSchedule(rule, new Date(today.getTime() - 864e5)).length >= rule.maxRuns) {
+      return null;
+    }
+  }
   const limit = end ? end : new Date(Date.UTC(today.getUTCFullYear() + 50, 0, 1));
   if (rule.period === "weekly") {
     const dow = rule.dayOfWeek;
@@ -3207,6 +3255,33 @@ function inferCounterpartyAccount(transactions, accounts, accountId, input = {})
     accumulate(map, counterparty, r.w, r.ms);
   }
   return pickWinner(map);
+}
+function rankCategoriesByUsage(transactions, categories, type, input = {}) {
+  const candidates = categories.filter((c) => c.active !== false && c.flow === type);
+  const byName2 = new Map(candidates.map((c) => [c.name, c]));
+  const nowMs = Date.parse(input.now ?? nowISO());
+  const map = /* @__PURE__ */ new Map();
+  for (const tx of transactions) {
+    if (tx.type !== type || tx.linkId) continue;
+    const cat = tx.category;
+    if (!cat || !byName2.has(cat)) continue;
+    const r = weightOf(tx.ts, nowMs);
+    if (!r) continue;
+    accumulate(map, cat, r.w, r.ms);
+  }
+  const pinyin = (a, b) => a.name.localeCompare(b.name, "zh");
+  return candidates.sort((a, b) => {
+    const sa = map.get(a.name);
+    const sb = map.get(b.name);
+    if (sa && sb) {
+      if (sa.weight !== sb.weight) return sb.weight - sa.weight;
+      if (sa.lastMs !== sb.lastMs) return sb.lastMs - sa.lastMs;
+      return pinyin(a, b);
+    }
+    if (sa) return -1;
+    if (sb) return 1;
+    return pinyin(a, b);
+  });
 }
 
 // ../../packages/core/src/accountOps.ts
@@ -3792,10 +3867,10 @@ function latestUpdatedAtById(events) {
   }
   return latest;
 }
-function hasUpdatedSince(current2, base) {
-  if (!current2) return false;
+function hasUpdatedSince(current, base) {
+  if (!current) return false;
   if (!base) return true;
-  return Date.parse(current2) > Date.parse(base);
+  return Date.parse(current) > Date.parse(base);
 }
 function planBatchDeleteTargets(selected, all) {
   const selectedIdSet = new Set(selected.map((t2) => t2.id));
@@ -3899,22 +3974,6 @@ function clampPositiveInt(v, fallback) {
   return n < 1 ? fallback : n;
 }
 
-// ../../packages/core/src/backupScheduling.ts
-var MS_PER_DAY = 864e5;
-function shouldAutoBackup(input) {
-  if (!input.config.backupEnabled) return false;
-  if (input.lastBackupMs <= 0) return true;
-  const intervalMs = input.config.backupIntervalDays * MS_PER_DAY;
-  return input.nowMs - input.lastBackupMs > intervalMs;
-}
-function selectAutoBackupsToPrune(entries, keep) {
-  if (keep < 1) return [];
-  const autos = entries.filter((e) => e.name.startsWith("auto-"));
-  if (autos.length <= keep) return [];
-  const sorted = [...autos].sort((a, b) => b.mtime - a.mtime);
-  return sorted.slice(keep);
-}
-
 // ../../packages/core/src/ledgerPassword.ts
 var PREFIX_PBKDF2 = "pbkdf2";
 var HASH_NAME = "SHA-256";
@@ -4005,7 +4064,7 @@ function parseLedgerPasswordMeta(raw) {
 }
 
 // src/main.ts
-var import_obsidian24 = require("obsidian");
+var import_obsidian26 = require("obsidian");
 
 // src/i18n/zh.ts
 var zh = {
@@ -4014,7 +4073,7 @@ var zh = {
   "settings.tab.category": "\u5206\u7C7B",
   "settings.tab.currency": "\u5E01\u79CD",
   "settings.tab.about": "\u5173\u4E8E",
-  "settings.general.startupTitle": "\u542F\u52A8\u8BBE\u7F6E",
+  "settings.general.startupTitle": "\u8BED\u8A00\u4E0E\u542F\u52A8",
   "settings.language.label": "\u8BED\u8A00",
   "settings.language.zh": "\u4E2D\u6587",
   "settings.language.en": "English",
@@ -4101,10 +4160,10 @@ var zh = {
   "txList.select": "\u9009\u62E9",
   "txList.selectAll": "\u5168\u9009",
   "txList.selectedN": "\u5DF2\u9009 {{n}} \u6761",
-  "txList.batchModify": "\u6279\u91CF\u4FEE\u6539",
+  "txList.batchModify": "\u4FEE\u6539",
   "txList.batchModifyOnlySameType": "\u6279\u91CF\u4FEE\u6539\u4EC5\u652F\u6301\u540C\u7C7B\u578B\u8BB0\u5F55",
   "txList.selectFirst": "\u8BF7\u5148\u9009\u62E9\u8BB0\u5F55",
-  "txList.batchDelete": "\u6279\u91CF\u5220\u9664",
+  "txList.batchDelete": "\u5220\u9664",
   "txList.batchDeleteConfirm": "\u5C06\u5220\u9664\u9009\u4E2D\u7684 {{n}} \u7B14\u6D41\u6C34\u3002\u6B64\u64CD\u4F5C\u4E0D\u53EF\u64A4\u9500\uFF0C\u786E\u5B9A\uFF1F",
   "txList.batchDeleteConfirmPartner": "\u5C06\u5220\u9664\u9009\u4E2D\u7684 {{selected}} \u7B14\u6D41\u6C34\uFF0C\u5E76\u8054\u52A8\u5220\u9664\u7ED3\u6E05\u5BF9\u7AEF {{partner}} \u7B14\uFF0C\u5171 {{total}} \u7B14\u3002\u6B64\u64CD\u4F5C\u4E0D\u53EF\u64A4\u9500\uFF0C\u786E\u5B9A\uFF1F",
   "tiedConflict.notice": "\u68C0\u6D4B\u5230 {{count}} \u7B14\u4EA4\u6613\u5B58\u5728\u540C\u6B65\u51B2\u7A81\uFF08\u65F6\u95F4\u6233\u76F8\u540C\uFF0C\u7ED3\u679C\u53D6\u51B3\u4E8E\u540C\u6B65\u987A\u5E8F\uFF09\u3002\u70B9\u51FB\u5E26 \u26A0\uFE0F \u7684\u6D41\u6C34\u7F16\u8F91\u5E76\u4FDD\u5B58\u53EF\u6D88\u9664\u3002",
@@ -4122,7 +4181,6 @@ var zh = {
   "txList.monthOut": "\u51FA",
   "txList.monthBalanceTitle": "{{account}} \u6708\u672B\u7D2F\u8BA1\u4F59\u989D",
   "txList.balancePrefix": "\u4F59 {{amount}}",
-  "txList.flatSortHint": "\u91D1\u989D\u6392\u5E8F\u65F6\u4E0D\u6309\u6708\u5206\u7EC4",
   "txList.expandAll": "\u5C55\u5F00",
   "txList.collapseAll": "\u6298\u53E0",
   "txList.loanDir.lend": "\u501F\u51FA",
@@ -4131,25 +4189,35 @@ var zh = {
   "txList.loanDir.repay": "\u8FD8\u6B3E",
   // KR4/task6: entryModal — reused desktop-aligned entry.* + plugin-specific
   "common.save": "\u4FDD\u5B58",
+  "common.mergedTag": "\uFF08\u5408\uFF09",
   "account.selectPlaceholder": "\u8BF7\u9009\u62E9",
   "entry.amount": "\u91D1\u989D",
-  "entry.amountWithCur": "\u91D1\u989D\uFF08{{cur}}\uFF09",
   "entry.again": "\u518D\u8BB0",
   "entry.saved": "\u5DF2\u4FDD\u5B58",
   "entry.fromNote": "\u2190 \u6765\u81EA\u5907\u6CE8",
-  "entry.rateLabel": "\u6C47\u7387\uFF081 {{from}} \u2192 {{to}}\uFF09",
+  "entry.paste": "\u7C98\u8D34",
+  "entry.pasteFailed": "\u26A0 \u8BFB\u53D6\u526A\u8D34\u677F\u5931\u8D25",
+  "entry.pasteInvalid": "\u26A0 \u526A\u8D34\u677F\u5185\u5BB9\u4E0D\u662F\u6709\u6548\u91D1\u989D",
+  "entry.rateLabel": "\u6C47\u7387",
   "entry.ratePlaceholder": "1 {{from}} = ? {{to}}",
-  "entry.rateHint": "\u6C47\u7387\u6309\u8868\u9884\u586B\uFF0C\u53EF\u6539\uFF1B\u7559\u7A7A\u6309 1:1 \u6298\u7B97",
-  "entry.toAmountLabel": "\u8F6C\u5165\u91D1\u989D\uFF08{{cur}}\uFF09",
+  "entry.rateHint": "\u7559\u7A7A\u6309 1 {{from}} = 1 {{to}}",
+  "entry.toAmountLabel": "\u8F6C\u5165\u91D1\u989D",
   "entry.toAmountPlaceholder": "\u5B9E\u5230 {{cur}} \u91D1\u989D",
-  "entry.impliedRateHint": "\u9690\u542B\u6C47\u7387 1 {{from}} = {{rate}} {{to}}\uFF08\u4EC5\u4F9B\u53C2\u8003\uFF09",
-  "entry.crossTransferHint": "\u8DE8\u5E01\u79CD\uFF1A\u586B\u8F6C\u5165\u8D26\u6237\uFF08{{cur}}\uFF09\u7684\u5B9E\u5230\u91D1\u989D",
+  "entry.impliedRateHint": "1 {{from}} = {{rate}} {{to}}",
   "entry.loanCurrencyMismatch": "\u501F\u8D37\u4E0D\u652F\u6301\u8DE8\u5E01\u79CD\uFF08\u5DF1\u65B9 {{ac}} / \u5BF9\u65B9 {{pc}}\uFF09\uFF0C\u8BF7\u4E3A\u5BF9\u65B9\u53E6\u5EFA\u540C\u5E01\u79CD\u8D26\u6237\u6216\u6539\u7528\u300C\u8F6C\u8D26\u300D",
   "entry.repeating": "\u2713 \u91CD\u590D",
   "entry.notRepeating": "\u4E0D\u91CD\u590D",
   "entry.startDate": "\u8D77\u59CB\u65E5\u671F",
   "entry.time": "\u65F6\u95F4",
   "entry.ruleName": "\u89C4\u5219\u540D\u79F0",
+  "entry.recurringCardTitle": "\u5468\u671F\u8D26\u89C4\u5219",
+  "entry.recurringDone": "\u5E94\u7528",
+  "entry.recurringDelete": "\u5220\u9664",
+  "entry.repeatSummary.monthly": "\u6BCF\u6708{{day}}\u65E5",
+  "entry.repeatSummary.weekly": "\u6BCF{{day}}",
+  "entry.repeatSummary.yearly": "\u6BCF\u5E74{{month}}\u6708{{day}}\u65E5",
+  "entry.repeatSince": "\u81EA {{date}}",
+  "entry.repeatUntil": "\u81F3 {{date}}",
   "entry.ruleNamePlaceholder": "\u5982\uFF1A\u6BCF\u6708\u623F\u79DF",
   "entry.period": "\u5468\u671F",
   "entry.periodValue.monthly": "\u6BCF\u6708",
@@ -4168,20 +4236,15 @@ var zh = {
   "entry.add": "\u6DFB\u52A0",
   "entry.newPerson": "\u65B0\u5BF9\u65B9",
   "entry.personNamePlaceholder": "\u59D3\u540D",
-  "entry.notePlaceholder": "\u53EF\u9009\uFF0C\u7C98\u8D34\u77ED\u4FE1/\u6587\u672C\u53EF\u81EA\u52A8\u63D0\u53D6\u91D1\u989D",
+  "entry.notePlaceholder": "\u7C98\u8D34\u6587\u672C\u53EF\u81EA\u52A8\u63D0\u53D6\u91D1\u989D",
   "entry.receivable": "\u5E94\u6536",
   "entry.payable": "\u5E94\u4ED8",
-  "entry.none": "\u65E0",
   "entry.nonePerson": "\u65E0\u5F80\u6765",
   "entry.settle": "\u7ED3\u6E05",
-  "entry.overdraftWarnShort": "\u5C06\u53D8\u4E3A {{amount}}",
-  "entry.personCurrentBase": "\u5BF9\u65B9\u5F53\u524D {{amount}}\uFF08{{state}}\uFF09",
-  "entry.outstandingBase": "\u5BF9\u65B9\u5F53\u524D\u672A\u7ED3 {{amount}}\uFF08{{state}}\uFF09",
-  "entry.settleExact": "\uFF1B\u6B63\u597D\u7ED3\u6E05\uFF0C\u65E0\u5DEE\u989D",
-  "entry.settleWriteoff": "\uFF1B\u5DEE\u989D {{amount}} \u8BB0\u4E3A\u3010{{category}}\xB7{{flow}}\u3011\uFF0C\u5BF9\u65B9\u6E05\u96F6",
-  "entry.settlePartial": "\uFF1B\u90E8\u5206\u5F52\u8FD8\u540E\u5BF9\u65B9\u4F59\u989D {{amount}}",
-  "entry.settleDirMismatchCollect": "\uFF1B\u65B9\u5411\u4E0E\u672A\u7ED3\u4E0D\u7B26\uFF0C\u8BF7\u6539\u9009\u300C\u8FD8\u6B3E\u300D",
-  "entry.settleDirMismatchRepay": "\uFF1B\u65B9\u5411\u4E0E\u672A\u7ED3\u4E0D\u7B26\uFF0C\u8BF7\u6539\u9009\u300C\u6536\u6B3E\u300D",
+  "entry.overdraftToast": "\u4FDD\u5B58\u540E\u300C{{account}}\u300D\u4F59\u989D\u5C06\u900F\u652F {{amount}}",
+  "entry.settleHint": "\u52FE\u9009\u6309\u672A\u7ED3\u5168\u989D\u7ED3\u6E05\uFF0C\u5DEE\u989D\u81EA\u52A8\u6838\u9500",
+  "entry.settleExact": "\u6B63\u597D\u7ED3\u6E05",
+  "entry.settleWriteoff": "\u5DEE\u989D {{amount}} \u8BB0 {{category}}\xB7{{flow}}",
   "entry.err.account": "\u8BF7\u9009\u62E9\u8D26\u6237",
   "entry.err.category": "\u8BF7\u9009\u62E9\u5206\u7C7B",
   "entry.err.fromAccount": "\u8BF7\u9009\u62E9\u8F6C\u51FA\u8D26\u6237",
@@ -4191,7 +4254,6 @@ var zh = {
   "entry.err.crossTransferAmount": "\u8DE8\u5E01\u79CD\u8F6C\u8D26\u9700\u586B\u5199\u8F6C\u5165\u8D26\u6237\u5E01\u79CD\u7684\u5B9E\u5230\u91D1\u989D",
   "entry.err.sameAccount": "\u8F6C\u51FA\u4E0E\u8F6C\u5165\u8D26\u6237\u4E0D\u80FD\u76F8\u540C",
   "entry.err.personOrCreate": "\u8BF7\u9009\u62E9\u6216\u65B0\u5EFA\u5BF9\u65B9",
-  "entry.err.personFirst": "\u8BF7\u5148\u9009\u62E9\u5BF9\u65B9",
   "entry.err.noOutstanding": "\u8BE5\u5F80\u6765\u5F53\u524D\u65E0\u672A\u7ED3\u4F59\u989D",
   "entry.err.shouldCollect": "\u5BF9\u65B9\u662F\u5E94\u6536\uFF08\u5BF9\u65B9\u6B20\u6211\uFF09\uFF0C\u8BF7\u6539\u9009\u300C\u6536\u6B3E\u300D",
   "entry.err.shouldRepay": "\u5BF9\u65B9\u662F\u5E94\u4ED8\uFF08\u6211\u6B20\u5BF9\u65B9\uFF09\uFF0C\u8BF7\u6539\u9009\u300C\u8FD8\u6B3E\u300D",
@@ -4215,6 +4277,7 @@ var zh = {
   "account.action.hide": "\u9690\u85CF\u8D26\u6237",
   "account.action.enableHint": "\u5C06\u8BE5\u8D26\u6237\u6062\u590D\u5230\u6D3B\u52A8\u5206\u7EC4",
   "account.action.hideHint": "\u5C06\u8BE5\u8D26\u6237\u79FB\u5165\u9690\u85CF\u8D26\u6237\u5206\u533A",
+  "account.action.hideConfirm": "\u786E\u5B9A\u9690\u85CF\u8D26\u6237\u300C{{name}}\u300D\uFF1F\u9690\u85CF\u540E\u53EF\u968F\u65F6\u5728\u9690\u85CF\u8D26\u6237\u5206\u533A\u6062\u590D\u3002",
   "account.action.merge": "\u5408\u5E76\u8D26\u6237",
   "account.action.mergeHint": "\u628A\u8BE5\u8D26\u6237\u5168\u90E8\u5386\u53F2\u5E76\u5165\u5176\u5B83\u8D26\u6237\uFF0C\u6E90\u8D26\u6237\u5C06\u88AB\u5220\u9664",
   "account.action.notFound": "\u8D26\u6237\u4E0D\u5B58\u5728\uFF0C\u5DF2\u5237\u65B0",
@@ -4285,11 +4348,15 @@ var zh = {
   "adjust.errEmptyTarget": "\u8BF7\u8F93\u5165\u76EE\u6807\u4F59\u989D",
   "adjust.errInvalidTarget": "\u8BF7\u8F93\u5165\u6709\u6548\u7684\u4F59\u989D",
   "adjust.writeFailed": "\u5199\u5165\u5931\u8D25\uFF1A{{msg}}",
+  "adjust.mergedNoteTag": "\u5408\u8BA1",
+  "adjust.investLossCategory": "\u6295\u8D44\u4E8F\u635F",
   // KR5/task6: balanceModal
   "balance.emptyNoAccounts": "\u6682\u65E0\u8D26\u6237\uFF0C\u70B9\u53F3\u4E0A\u300C\uFF0B\u300D\u65B0\u5EFA",
   "balance.createAccountBtn": "\uFF0B \u65B0\u5EFA\u8D26\u6237",
   "balance.netWorth": "\u51C0\u8D44\u4EA7",
   "balance.netWorthWithCur": "\u51C0\u8D44\u4EA7\uFF08{{cur}}\uFF09",
+  "balance.fixedAssets": "\u56FA\u5B9A\u8D44\u4EA7 {{amount}}",
+  "balance.liquidNetWorth": "\u6D41\u52A8\u51C0\u8D44\u4EA7 {{amount}}",
   "balance.totalAssets": "\u603B\u8D44\u4EA7",
   "balance.totalLiabilities": "\u603B\u8D1F\u503A",
   "balance.creditPayable": "\u4FE1\u7528\u5361\u5E94\u8FD8 {{amount}}",
@@ -4310,8 +4377,7 @@ var zh = {
   "balance.typeFilterLabel": "\u8D26\u6237\u7C7B\u578B",
   "balance.typeLabel": "\u7C7B\u578B",
   // 不分组模式（默认态）：主账户聚合行的「合」标注 + 金额胶囊内父自身余额括注（单字省宽）
-  "balance.mergedTag": "\u5408",
-  "balance.ownAmountNote": "\uFF08\u81EA {{amt}}\uFF09",
+  "balance.mergedDisplayName": "{{name}}\uFF08\u5408\uFF09",
   // 分组方式可见短标签（一行容纳三控件；aria 仍用 modeLabel 全称）
   "accountGrouping.modeLabelShort": "\u5206\u7EC4",
   // 账户分组方式（与桌面 accountGrouping.* 同名对齐；type-group 为默认）
@@ -4353,24 +4419,20 @@ var zh = {
   "report.expectedYield.rateDist": "\u6536\u76CA\u7387\u533A\u95F4\u5206\u5E03\uFF08\u91D1\u989D \xB7 \u5360\u6BD4\uFF09",
   "report.expectedYield.riskDist": "\u98CE\u9669\u7B49\u7EA7\u5206\u5E03\uFF08\u91D1\u989D \xB7 \u5360\u6BD4\uFF09",
   "report.expectedYield.liquidityDist": "\u6D41\u52A8\u6027\u7B49\u7EA7\u5206\u5E03\uFF08\u91D1\u989D \xB7 \u5360\u6BD4\uFF09",
+  "report.expectedYield.distTabRate": "\u6536\u76CA\u7387\u533A\u95F4",
+  "report.expectedYield.distTabRisk": "\u98CE\u9669\u7B49\u7EA7",
+  "report.expectedYield.distTabLiquidity": "\u6D41\u52A8\u6027\u7B49\u7EA7",
   "report.expectedYield.dueSoon": "\u5373\u5C06\u5230\u671F",
   "report.expectedYield.overdue": "\u5DF2\u5230\u671F",
-  "report.expectedYield.mergedTag": "\uFF08\u5408\u5E76\uFF09",
   "report.expectedYield.riskLevel": "\u98CE\u9669\u7B49\u7EA7",
   "report.expectedYield.liquidityLevel": "\u6D41\u52A8\u6027\u7B49\u7EA7",
   "report.expectedYield.empty": "\u6682\u65E0\u9884\u4F30\u6570\u636E\u2014\u2014\u5728\u8D26\u6237\u5C5E\u6027\u4E2D\u8BBE\u7F6E\u9884\u4F30\u5E74\u5316\u6216\u5230\u671F\u65E5\u540E\u663E\u793A",
-  "report.expectedYield.sortLabel": "\u6392\u5E8F",
-  "report.expectedYield.sortAmount": "\u6536\u76CA\u91D1\u989D \u9AD8\u2192\u4F4E",
-  "report.expectedYield.sortPrincipal": "\u672C\u91D1 \u9AD8\u2192\u4F4E",
-  "report.expectedYield.sortRate": "\u5E74\u5316 \u9AD8\u2192\u4F4E",
-  "report.expectedYield.sortName": "\u540D\u79F0 A\u2192Z",
   "report.expectedYield.colAccount": "\u8D26\u6237 / \u4EA7\u54C1",
   "report.expectedYield.colPrincipal": "\u672C\u91D1",
   "report.expectedYield.colRate": "\u5E74\u5316",
-  "report.expectedYield.colAmount": "\u9884\u4F30\u5E74\u91D1\u989D",
-  "report.expectedYield.assetTable": "\u8D44\u4EA7\uFF08\u6536\u76CA\uFF09",
-  "report.expectedYield.costTable": "\u8D1F\u503A\uFF08\u8D39\u606F\uFF09",
+  "report.expectedYield.colAmount": "\u9884\u4F30\u6536\u76CA",
   "report.expectedYield.total": "\u5408\u8BA1",
+  "report.expectedYield.helpDetail": "\u91D1\u989D\u5747\u4E3A\u672C\u4F4D\u5E01 {{cur}} \u53E3\u5F84\uFF1A\u6309\u4EA4\u6613\u6C47\u7387\u5FEB\u7167\u6298\u7B97\uFF0C\u6574\u6570\u663E\u793A\u3001\u4E0D\u5E26\u8D27\u5E01\u7B26\u53F7\uFF1B\u5916\u5E01\u8D26\u6237\u62EC\u6CE8\u539F\u5E01\u79CD\u91D1\u989D\u3002",
   "report.incomeCategory": "\u6536\u5165\u5206\u7C7B",
   "report.expenseCategory": "\u652F\u51FA\u5206\u7C7B",
   "report.stat.income": "\u6536\u5165",
@@ -4382,8 +4444,8 @@ var zh = {
   "report.barClickHint": "\u70B9\u51FB\u67E5\u770B\u6D41\u6C34\u660E\u7EC6",
   "report.trend.byYear": "\u6536\u652F\u8D8B\u52BF\uFF08\u6309\u5E74\uFF09",
   "report.trend.byMonth": "\u6536\u652F\u8D8B\u52BF\uFF08\u6309\u6708\uFF09",
-  "report.trend.clickHint": "\u70B9\u51FB\u67F1\u5B50\u67E5\u770B\u6536\u652F\u660E\u7EC6",
-  "report.trend.monthSuffix": "{{bucket}} \u6708",
+  "report.trend.clickHint": "\u70B9\u51FB\u67F1\u5B50\u67E5\u770B\u6536\u652F\u660E\u7EC6\uFF0C\u70B9\u5361\u7247\u8DF3\u8F6C\u6D41\u6C34",
+  "report.trend.cardDrillHint": "\u8DF3\u8F6C\u8BE5\u533A\u95F4\u6D41\u6C34\u660E\u7EC6",
   "report.netWorth.byYear": "\u51C0\u503C\u8D8B\u52BF\uFF08\u6309\u5E74\uFF09",
   "report.netWorth.byMonth": "\u51C0\u503C\u8D8B\u52BF\uFF08\u6309\u6708\uFF09",
   "report.netWorth.clickHint": "\u70B9\u51FB\u8282\u70B9\u67E5\u770B\u51C0\u503C\u660E\u7EC6",
@@ -4541,7 +4603,15 @@ var zh = {
   "settings.currency.errMissingRate": "\u4EE5\u4E0B\u5E01\u79CD\u7F3A\u5C11\u6709\u6548\u6C47\u7387\uFF1A{{list}}",
   "settings.currency.errDuplicates": "\u91CD\u590D\u5E01\u79CD\uFF1A{{list}}",
   "settings.currency.savedNotice": "\u5DF2\u4FDD\u5B58\u6C47\u7387\u8868",
-  "settings.currency.autoRefreshLabel": "\u81EA\u52A8\u5237\u65B0\u6C47\u7387\uFF08\u6BCF\u5929\uFF09",
+  "settings.currency.autoRefreshLabel": "\u81EA\u52A8\u5237\u65B0\u6C47\u7387",
+  "settings.currency.freqEvery": "\u6BCF",
+  "settings.currency.freqUnit": "\u5929",
+  "settings.currency.historyBtn": "\u53D8\u66F4\u53F2",
+  "settings.currency.historyTitle": "\u6C47\u7387\u53D8\u66F4\u53F2",
+  "settings.currency.historyEmpty": "\u6682\u65E0\u53D8\u66F4\u8BB0\u5F55",
+  "settings.currency.srcManual": "\u624B\u52A8",
+  "settings.currency.srcOnline": "\u5728\u7EBF",
+  "settings.currency.srcRebase": "\u5207\u6362\u672C\u4F4D\u5E01",
   "settings.currency.refreshBtn": "\u5237\u65B0\u6C47\u7387",
   "settings.currency.refreshing": "\u5237\u65B0\u4E2D\u2026",
   "settings.currency.rateDateAndRefreshed": "\u6C47\u7387\u65E5\u671F {{date}} \xB7 \u5237\u65B0\u4E8E {{time}}",
@@ -4560,6 +4630,7 @@ var zh = {
   "settings.recurring.paused": "\u5DF2\u6682\u505C",
   "settings.recurring.enabledNotice": "\u5DF2\u542F\u7528",
   "settings.recurring.nextPeriodLabel": "\u4E0B\u4E00\u671F\uFF1A",
+  "settings.recurring.endedLabel": "\u5DF2\u7ED3\u675F\u4E8E",
   "settings.recurring.viewTxAria": "\u67E5\u770B\u8BE5\u89C4\u5219\u751F\u6210\u7684\u6D41\u6C34",
   "settings.recurring.toggleFailed": "\u64CD\u4F5C\u5931\u8D25\uFF1A{{msg}}",
   "settings.recurring.deleteConfirm": "\u786E\u5B9A\u5220\u9664\u5468\u671F\u8D26\u89C4\u5219\u300C{{name}}\u300D\uFF1F\u5DF2\u751F\u6210\u7684\u4EA4\u6613\u4E0D\u4F1A\u88AB\u5220\u9664\u3002",
@@ -4793,11 +4864,11 @@ var zh = {
   "accountsPlan.tabs.plan": "\u8D26\u6237\u89C4\u5212",
   "accountsPlan.tabs.yield": "\u9884\u4F30\u6536\u76CA",
   "accountsPlan.summaryTitle": "\u89C4\u5212\u6C47\u603B",
-  "accountsPlan.totalProgress": "\u5DF2\u89C4\u5212\u6BD4\u4F8B",
   "accountsPlan.chipHint": "\u91D1\u989D\u5747\u4E3A{{cur}}\uFF08\u672C\u4F4D\u5E01\uFF09\uFF0C\u7701\u7565\u5E01\u79CD\u7B26\u53F7\uFF1B\u80F6\u56CA\u6570\u5B57\u4E3A\u76EE\u6807\u4F59\u989D\uFF08\u70B9\u6309\u53EF\u4FEE\u6539\uFF09\u3002",
   "accountsPlan.plannedOnly": "\u5DF2\u8BBE\u7EC4\u76EE\u6807\u7684\u7EC4\u6309\u6574\u7EC4\u5B9E\u9645\u5BF9\u7167;\u7EC4\u5185\u8D26\u6237\u76EE\u6807\u4EC5\u4F5C\u53C2\u8003\u3002\u5916\u5E01\u4F59\u989D\u6309\u5F53\u524D\u6C47\u7387\u6298\u7B97\u3002",
-  "accountsPlan.plannedCount": "\u5DF2\u89C4\u5212 {{planned}}/{{total}} \u4E2A\u5206\u7EC4",
   "accountsPlan.unplannedGroups": "\u8FD8\u6709 {{n}} \u4E2A\u5206\u7EC4\u672A\u8BBE\u76EE\u6807",
+  "accountsPlan.summaryModeHint": "\u7EC4\u76EE\u6807\u6309\u8BBE\u7F6E\u65F6\u7684\u5206\u7EC4\u65B9\u5F0F\u7EDF\u8BA1\uFF0C\u5207\u6362\u5206\u7EC4\u65B9\u5F0F\u540E\u5DF2\u89C4\u5212\u53EA\u8BA1\u5165\u5F53\u524D\u5206\u7EC4\u4E0B\u7684\u76EE\u6807\u3002",
+  "accountsPlan.summaryModeChanged": "\u5DF2\u89C4\u5212\u968F\u5206\u7EC4\u65B9\u5F0F\u53D8\u5316\uFF1A{{old}} \u2192 {{new}}",
   "accountsPlan.groupTargetField": "\u7EC4\u76EE\u6807\u91D1\u989D({{cur}})",
   "accountsPlan.setGroupTarget": "\u8BBE\u7EC4\u76EE\u6807",
   "accountsPlan.refTarget": "\u53C2\u8003 {{amt}}",
@@ -4828,7 +4899,7 @@ var en = {
   "settings.tab.category": "Categories",
   "settings.tab.currency": "Currency",
   "settings.tab.about": "About",
-  "settings.general.startupTitle": "Startup",
+  "settings.general.startupTitle": "Language & startup",
   "settings.language.label": "Language",
   "settings.language.zh": "Chinese",
   "settings.language.en": "English",
@@ -4915,10 +4986,10 @@ var en = {
   "txList.select": "Select",
   "txList.selectAll": "Select all",
   "txList.selectedN": "{{n}} selected",
-  "txList.batchModify": "Batch edit",
+  "txList.batchModify": "Edit",
   "txList.batchModifyOnlySameType": "Batch edit requires same-type entries",
   "txList.selectFirst": "Select entries first",
-  "txList.batchDelete": "Batch delete",
+  "txList.batchDelete": "Delete",
   "txList.batchDeleteConfirm": "Delete {{n}} selected transactions? This cannot be undone. Continue?",
   "txList.batchDeleteConfirmPartner": "Will delete {{selected}} selected transactions plus {{partner}} linked settlement partner(s), {{total}} total. This cannot be undone. Continue?",
   "tiedConflict.notice": "{{count}} transaction(s) have sync conflicts (same timestamp; result depends on sync order). Tap a row marked \u26A0\uFE0F and save to resolve.",
@@ -4936,7 +5007,6 @@ var en = {
   "txList.monthOut": "Out",
   "txList.monthBalanceTitle": "{{account}} month-end balance",
   "txList.balancePrefix": "Bal {{amount}}",
-  "txList.flatSortHint": "Not grouped by month when sorted by amount",
   "txList.expandAll": "Expand",
   "txList.collapseAll": "Collapse",
   "txList.loanDir.lend": "Lend",
@@ -4945,25 +5015,35 @@ var en = {
   "txList.loanDir.repay": "Repay",
   // KR4/task6: entryModal — reused desktop-aligned entry.* + plugin-specific
   "common.save": "Save",
+  "common.mergedTag": "(merged)",
   "account.selectPlaceholder": "Select",
   "entry.amount": "Amount",
-  "entry.amountWithCur": "Amount ({{cur}})",
   "entry.again": "Save & new",
   "entry.saved": "Saved",
   "entry.fromNote": "\u2190 from note",
-  "entry.rateLabel": "Rate (1 {{from}} \u2192 {{to}})",
+  "entry.paste": "Paste",
+  "entry.pasteFailed": "\u26A0 Failed to read clipboard",
+  "entry.pasteInvalid": "\u26A0 Clipboard has no valid amount",
+  "entry.rateLabel": "Rate",
   "entry.ratePlaceholder": "1 {{from}} = ? {{to}}",
-  "entry.rateHint": "Pre-filled from rate table, editable; blank = 1:1",
-  "entry.toAmountLabel": "Transfer-in amount ({{cur}})",
+  "entry.rateHint": "Blank: 1 {{from}} = 1 {{to}}",
+  "entry.toAmountLabel": "To amount",
   "entry.toAmountPlaceholder": "Received amount in {{cur}}",
-  "entry.impliedRateHint": "Implied rate 1 {{from}} = {{rate}} {{to}} (for reference)",
-  "entry.crossTransferHint": "Cross-currency: enter received amount in to-account ({{cur}})",
+  "entry.impliedRateHint": "1 {{from}} = {{rate}} {{to}}",
   "entry.loanCurrencyMismatch": "Loans don't support cross-currency (mine {{ac}} / theirs {{pc}}). Create a same-currency account for them or use Transfer.",
   "entry.repeating": "\u2713 Repeats",
   "entry.notRepeating": "One-time",
   "entry.startDate": "Start date",
   "entry.time": "Time",
   "entry.ruleName": "Rule name",
+  "entry.recurringCardTitle": "Recurring Rule",
+  "entry.recurringDone": "Apply",
+  "entry.recurringDelete": "Delete",
+  "entry.repeatSummary.monthly": "Monthly on day {{day}}",
+  "entry.repeatSummary.weekly": "Weekly on {{day}}",
+  "entry.repeatSummary.yearly": "Yearly on {{month}}/{{day}}",
+  "entry.repeatSince": "from {{date}}",
+  "entry.repeatUntil": "until {{date}}",
   "entry.ruleNamePlaceholder": "e.g. Monthly rent",
   "entry.period": "Period",
   "entry.periodValue.monthly": "Monthly",
@@ -4982,20 +5062,15 @@ var en = {
   "entry.add": "Add",
   "entry.newPerson": "New party",
   "entry.personNamePlaceholder": "Name",
-  "entry.notePlaceholder": "Optional \u2014 paste SMS/text to auto-extract amount",
+  "entry.notePlaceholder": "Paste text to auto-extract amount",
   "entry.receivable": "receivable",
   "entry.payable": "payable",
-  "entry.none": "none",
   "entry.nonePerson": "no entries",
   "entry.settle": "Settle",
-  "entry.overdraftWarnShort": "will become {{amount}}",
-  "entry.personCurrentBase": "Counterparty now {{amount}} ({{state}})",
-  "entry.outstandingBase": "Outstanding {{amount}} ({{state}})",
-  "entry.settleExact": "; settles exactly, no difference",
-  "entry.settleWriteoff": "; difference {{amount}} booked to [{{category}}\xB7{{flow}}], counterparty cleared",
-  "entry.settlePartial": "; after partial return, counterparty balance {{amount}}",
-  "entry.settleDirMismatchCollect": "; direction conflicts with outstanding \u2014 switch to Repay",
-  "entry.settleDirMismatchRepay": "; direction conflicts with outstanding \u2014 switch to Collect",
+  "entry.overdraftToast": '"{{account}}" will go negative after save: {{amount}}',
+  "entry.settleHint": "Check to settle in full; difference auto-written-off",
+  "entry.settleExact": "settles exactly",
+  "entry.settleWriteoff": "difference {{amount}} to {{category}}\xB7{{flow}}",
   "entry.err.account": "Please pick an account",
   "entry.err.category": "Please pick a category",
   "entry.err.fromAccount": "Please pick a from-account",
@@ -5005,7 +5080,6 @@ var en = {
   "entry.err.crossTransferAmount": "Cross-currency transfer needs the received amount in the to-account currency",
   "entry.err.sameAccount": "From and to accounts must differ",
   "entry.err.personOrCreate": "Select or create a counterparty",
-  "entry.err.personFirst": "Pick a counterparty first",
   "entry.err.noOutstanding": "This counterparty has no outstanding balance",
   "entry.err.shouldCollect": 'Counterparty is receivable (they owe you) \u2014 switch to "Collect"',
   "entry.err.shouldRepay": 'Counterparty is payable (you owe them) \u2014 switch to "Repay"',
@@ -5029,6 +5103,7 @@ var en = {
   "account.action.hide": "Hide account",
   "account.action.enableHint": "Restore this account to the active group",
   "account.action.hideHint": "Move this account to the hidden group",
+  "account.action.hideConfirm": 'Hide account "{{name}}"? You can restore it from the hidden group at any time.',
   "account.action.merge": "Merge account",
   "account.action.mergeHint": "Merge this account's full history into another; the source account will be deleted",
   "account.action.notFound": "Account not found; refreshed",
@@ -5099,11 +5174,15 @@ var en = {
   "adjust.errEmptyTarget": "Please enter a target balance",
   "adjust.errInvalidTarget": "Please enter a valid balance",
   "adjust.writeFailed": "Write failed: {{msg}}",
+  "adjust.mergedNoteTag": "total",
+  "adjust.investLossCategory": "Investment Loss",
   // KR5/task6: balanceModal
   "balance.emptyNoAccounts": 'No accounts yet \u2014 tap "\uFF0B" at the top right to create one',
   "balance.createAccountBtn": "+ New account",
   "balance.netWorth": "Net worth",
   "balance.netWorthWithCur": "Net worth ({{cur}})",
+  "balance.fixedAssets": "Fixed assets {{amount}}",
+  "balance.liquidNetWorth": "Liquid net {{amount}}",
   "balance.totalAssets": "Total assets",
   "balance.totalLiabilities": "Total liabilities",
   "balance.creditPayable": "Credit due {{amount}}",
@@ -5124,8 +5203,7 @@ var en = {
   "balance.typeFilterLabel": "Account type",
   "balance.typeLabel": "Type",
   // Ungrouped mode (default): "total" tag on parent aggregate row + own-balance note inside amount pill
-  "balance.mergedTag": "total",
-  "balance.ownAmountNote": " (own {{amt}})",
+  "balance.mergedDisplayName": "{{name}} (merged)",
   // Short visible label for grouping (aria keeps the full modeLabel)
   "accountGrouping.modeLabelShort": "Group",
   // Account grouping modes (key names mirror desktop accountGrouping.*; type-group is the default)
@@ -5167,24 +5245,20 @@ var en = {
   "report.expectedYield.rateDist": "Rate distribution (amount \xB7 share)",
   "report.expectedYield.riskDist": "Risk level distribution (amount \xB7 share)",
   "report.expectedYield.liquidityDist": "Liquidity level distribution (amount \xB7 share)",
+  "report.expectedYield.distTabRate": "Rate range",
+  "report.expectedYield.distTabRisk": "Risk level",
+  "report.expectedYield.distTabLiquidity": "Liquidity level",
   "report.expectedYield.dueSoon": "Due soon",
   "report.expectedYield.overdue": "Overdue",
-  "report.expectedYield.mergedTag": " (merged)",
   "report.expectedYield.riskLevel": "Risk level",
   "report.expectedYield.liquidityLevel": "Liquidity level",
   "report.expectedYield.empty": "No estimates yet \u2014 set an expected APR or maturity date in account properties",
-  "report.expectedYield.sortLabel": "Sort",
-  "report.expectedYield.sortAmount": "Annual amount high\u2192low",
-  "report.expectedYield.sortPrincipal": "Principal high\u2192low",
-  "report.expectedYield.sortRate": "APR high\u2192low",
-  "report.expectedYield.sortName": "Name A\u2192Z",
   "report.expectedYield.colAccount": "Account / product",
   "report.expectedYield.colPrincipal": "Principal",
   "report.expectedYield.colRate": "APR",
-  "report.expectedYield.colAmount": "Expected annual amount",
-  "report.expectedYield.assetTable": "Assets (income)",
-  "report.expectedYield.costTable": "Liabilities (cost)",
+  "report.expectedYield.colAmount": "Expected yield",
   "report.expectedYield.total": "Total",
+  "report.expectedYield.helpDetail": "All amounts are in base currency {{cur}}: converted at each transaction's rate snapshot, shown as integers without currency symbols; foreign-currency accounts show the original amount in parentheses.",
   "report.incomeCategory": "Income by category",
   "report.expenseCategory": "Expense by category",
   "report.stat.income": "Income",
@@ -5196,8 +5270,8 @@ var en = {
   "report.barClickHint": "Click to view transactions",
   "report.trend.byYear": "Income & expense trend (by year)",
   "report.trend.byMonth": "Income & expense trend (by month)",
-  "report.trend.clickHint": "Click a bar for details",
-  "report.trend.monthSuffix": "{{bucket}}",
+  "report.trend.clickHint": "Click a bar for details \xB7 tap a card to open transactions",
+  "report.trend.cardDrillHint": "Open transactions for this period",
   "report.netWorth.byYear": "Net worth trend (by year)",
   "report.netWorth.byMonth": "Net worth trend (by month)",
   "report.netWorth.clickHint": "Tap a point for net worth details",
@@ -5355,7 +5429,15 @@ var en = {
   "settings.currency.errMissingRate": "These currencies lack a valid rate: {{list}}",
   "settings.currency.errDuplicates": "Duplicate currencies: {{list}}",
   "settings.currency.savedNotice": "Rate table saved",
-  "settings.currency.autoRefreshLabel": "Auto-refresh rates (daily)",
+  "settings.currency.autoRefreshLabel": "Auto-refresh rates",
+  "settings.currency.freqEvery": "every",
+  "settings.currency.freqUnit": "days",
+  "settings.currency.historyBtn": "History",
+  "settings.currency.historyTitle": "Rate change history",
+  "settings.currency.historyEmpty": "No changes recorded yet",
+  "settings.currency.srcManual": "Manual",
+  "settings.currency.srcOnline": "Online",
+  "settings.currency.srcRebase": "Base switch",
   "settings.currency.refreshBtn": "Refresh rates",
   "settings.currency.refreshing": "Refreshing\u2026",
   "settings.currency.rateDateAndRefreshed": "Rate date {{date}} \xB7 refreshed at {{time}}",
@@ -5374,6 +5456,7 @@ var en = {
   "settings.recurring.paused": "Paused",
   "settings.recurring.enabledNotice": "Enabled",
   "settings.recurring.nextPeriodLabel": "Next: ",
+  "settings.recurring.endedLabel": "Ended ",
   "settings.recurring.viewTxAria": "View transactions generated by this rule",
   "settings.recurring.toggleFailed": "Action failed: {{msg}}",
   "settings.recurring.deleteConfirm": 'Delete recurring rule "{{name}}"? Already-generated transactions are kept.',
@@ -5607,11 +5690,11 @@ var en = {
   "accountsPlan.tabs.plan": "Planning",
   "accountsPlan.tabs.yield": "Expected yield",
   "accountsPlan.summaryTitle": "Planning summary",
-  "accountsPlan.totalProgress": "Planned ratio",
   "accountsPlan.chipHint": "Amounts are in {{cur}} (base currency, symbol omitted); pill shows the target balance (tap to edit).",
   "accountsPlan.plannedOnly": "Groups with a target compare the whole group's actual; per-account targets inside are references only. Balances converted at current rates.",
-  "accountsPlan.plannedCount": "{{planned}} of {{total}} groups planned",
   "accountsPlan.unplannedGroups": "{{n}} group(s) not planned yet",
+  "accountsPlan.summaryModeHint": "Group targets are stored per grouping mode; after switching, the planned total counts only targets visible under the current grouping.",
+  "accountsPlan.summaryModeChanged": "Planned total changed with grouping: {{old}} \u2192 {{new}}",
   "accountsPlan.groupTargetField": "Group target ({{cur}})",
   "accountsPlan.setGroupTarget": "Set group target",
   "accountsPlan.refTarget": "Ref {{amt}}",
@@ -5722,21 +5805,31 @@ function settlementLabels() {
 
 // src/accountGrouping.ts
 var byName = (a, b) => a.name.localeCompare(b.name, "zh");
-var currentMode = DEFAULT_ACCOUNT_GROUPING_MODE;
+var getLedger = () => "";
+var modeByLedger = /* @__PURE__ */ new Map();
 var persistMode = null;
-function resolveAccountGroupingMode(raw) {
-  return isAccountGroupingMode(raw) ? raw : DEFAULT_ACCOUNT_GROUPING_MODE;
+function resolveAccountGroupingMap(raw, currentLedger) {
+  if (isAccountGroupingMode(raw)) return { [currentLedger]: raw };
+  if (raw === null || Array.isArray(raw) || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && isAccountGroupingMode(v)) out[k] = v;
+  }
+  return out;
 }
-function initAccountGroupingMode(mode, persist2) {
-  currentMode = mode;
+function initAccountGroupingMode(ledgerGetter, modes, persist2) {
+  getLedger = ledgerGetter;
+  modeByLedger.clear();
+  for (const [k, v] of Object.entries(modes)) modeByLedger.set(k, v);
   persistMode = persist2;
 }
 function accountGroupingMode() {
-  return currentMode;
+  return modeByLedger.get(getLedger()) ?? DEFAULT_ACCOUNT_GROUPING_MODE;
 }
 async function setAccountGroupingMode(mode) {
-  currentMode = mode;
-  await persistMode?.(mode);
+  const ledger = getLedger();
+  modeByLedger.set(ledger, mode);
+  await persistMode?.(ledger, mode);
 }
 function displayTypeLabel2(type, storedLabel) {
   return displayTypeLabel(type, storedLabel, (key) => t(key));
@@ -5816,21 +5909,31 @@ function fillAccountOptions(sel, accounts, value, includeHidden, settings, typeF
 }
 
 // src/planGrouping.ts
-var current = DEFAULT_PLAN_GROUPING_MODE;
+var getLedger2 = () => "";
+var modeByLedger2 = /* @__PURE__ */ new Map();
 var persist = null;
-function resolvePlanGrouping(raw) {
-  return isAccountGroupingMode(raw) ? raw : DEFAULT_PLAN_GROUPING_MODE;
+function resolvePlanGroupingMap(raw, currentLedger) {
+  if (isAccountGroupingMode(raw)) return { [currentLedger]: raw };
+  if (raw === null || Array.isArray(raw) || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && isAccountGroupingMode(v)) out[k] = v;
+  }
+  return out;
 }
-function initPlanGrouping(mode, persistCb) {
-  current = mode;
+function initPlanGrouping(ledgerGetter, modes, persistCb) {
+  getLedger2 = ledgerGetter;
+  modeByLedger2.clear();
+  for (const [k, v] of Object.entries(modes)) modeByLedger2.set(k, v);
   persist = persistCb;
 }
 function planGroupingMode() {
-  return current;
+  return modeByLedger2.get(getLedger2()) ?? DEFAULT_PLAN_GROUPING_MODE;
 }
 async function setPlanGroupingMode(mode) {
-  current = mode;
-  await persist?.(mode);
+  const ledger = getLedger2();
+  modeByLedger2.set(ledger, mode);
+  await persist?.(ledger, mode);
 }
 
 // src/logger.ts
@@ -6022,8 +6125,23 @@ var ObsidianDataAdapter = class _ObsidianDataAdapter {
     if (!data || typeof data !== "object" || Array.isArray(data)) return {};
     return data;
   }
-  async writeRates(rates) {
+  async writeRates(rates, source = "manual") {
+    let history = null;
+    try {
+      const old = await this.readRates();
+      const changes = diffRateTable(old, rates);
+      if (changes.length > 0) history = { ts: nowISO(), source, changes };
+    } catch {
+    }
     await this.writeFile("rates.json", JSON.stringify(rates, null, 2));
+    if (history) {
+      try {
+        const existing = await this.readFile("rate-history.jsonl");
+        await this.writeFile("rate-history.jsonl", (existing ?? "") + JSON.stringify(history) + "\n");
+      } catch (e) {
+        pluginLogger.warn("adapter", "\u6C47\u7387\u53D8\u66F4\u53F2\u5199\u5165\u5931\u8D25", { err: String(e) });
+      }
+    }
   }
   async readBaseCurrency() {
     const data = await this.readLedgerJson(this.dataSubdir);
@@ -6101,11 +6219,28 @@ var ObsidianDataAdapter = class _ObsidianDataAdapter {
     if (!data || typeof data !== "object") return { ...DEFAULT_RATE_CONFIG };
     return {
       autoRefresh: typeof data.autoRefresh === "boolean" ? data.autoRefresh : void 0,
+      refreshDays: typeof data.refreshDays === "number" ? normalizeRateRefreshDays(data.refreshDays) : void 0,
       lastSuccess: typeof data.lastSuccess === "string" ? data.lastSuccess : void 0
     };
   }
   async writeRateConfig(config) {
     await this.writeFile("rate-config.json", JSON.stringify(config, null, 2));
+  }
+  /** 读汇率变更史（rate-history.jsonl），最新在前，至多 limit 条；文件缺失返回空、损坏行跳过。 */
+  async readRateHistory(limit = 200) {
+    const text = await this.readFile("rate-history.jsonl");
+    if (text == null) return [];
+    const entries = [];
+    for (const line of text.split("\n")) {
+      const s = line.trim();
+      if (!s) continue;
+      try {
+        const e = JSON.parse(s);
+        if (e && typeof e === "object" && Array.isArray(e.changes)) entries.push(e);
+      } catch {
+      }
+    }
+    return entries.slice(-limit).reverse();
   }
   /** 读取账本 ledger.json；缺失/损坏返回 {}。含密码字段（供 readLedgerPasswordMeta 解析）。 */
   async readLedgerJson(subdir) {
@@ -6465,10 +6600,137 @@ var ObsidianDataAdapter = class _ObsidianDataAdapter {
 };
 
 // src/diagLogModal.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian3 = require("obsidian");
+
+// src/navBar.ts
+var import_obsidian = require("obsidian");
+var inAppSettingsHidden = false;
+function setInAppSettingsHidden(hidden) {
+  inAppSettingsHidden = hidden;
+}
+function isInAppSettingsHidden() {
+  return inAppSettingsHidden;
+}
+function navIndex(p) {
+  switch (p) {
+    case "entry":
+      return 0;
+    case "list":
+    case "detail":
+      return 1;
+    case "balance":
+      return 2;
+    case "report":
+      return 3;
+    case "settings":
+      return 4;
+  }
+}
+function slideDirection(from, to) {
+  return navIndex(to) >= navIndex(from) ? "right" : "left";
+}
+function prepareModalContainer(container) {
+  container.addClass("accounting-app");
+  container.style.transition = "none";
+  container.style.animation = "none";
+  container.style.transform = "none";
+  container.style.position = "fixed";
+  container.style.inset = "0";
+  container.style.width = "100vw";
+  container.style.height = "100vh";
+  container.style.maxWidth = "100vw";
+  container.style.maxHeight = "100vh";
+  container.style.overflow = "hidden";
+  const modalEl = container.querySelector(".modal");
+  if (modalEl) {
+    const m = modalEl;
+    m.style.transition = "none";
+    m.style.animation = "none";
+    m.style.transform = "none";
+    m.style.width = "100vw";
+    m.style.height = "100vh";
+    m.style.maxWidth = "100vw";
+    m.style.maxHeight = "100vh";
+    m.style.borderRadius = "0";
+    m.style.margin = "0";
+    m.style.overflow = "hidden";
+  }
+}
+function slideClass(slide) {
+  if (!slide) return void 0;
+  return slide === "right" ? "accounting-slide-right" : "accounting-slide-left";
+}
+function presetModalChrome(modalEl, containerEl) {
+  modalEl.addClass("accounting-fullscreen");
+  if (!import_obsidian.Platform.isMobile) modalEl.addClass("accounting-desktop");
+  containerEl.addClass("accounting-app");
+  const m = modalEl;
+  const c = containerEl;
+  m.style.animation = "none";
+  m.style.transition = "none";
+  c.style.animation = "none";
+  c.style.transition = "none";
+}
+function detachForInstantClose(containerEl) {
+  if (import_obsidian.Platform.isMobile) containerEl.detach();
+}
+var InstantCloseModal = class extends import_obsidian.Modal {
+  close() {
+    detachForInstantClose(this.containerEl);
+    super.close();
+  }
+};
+function renderNavBar(container, current, ctx, closeSelf) {
+  container.querySelectorAll(".accounting-nav-bar").forEach((el) => el.remove());
+  const bar = container.createDiv({ cls: "accounting-nav-bar" });
+  const items = [
+    // 切换一律「先开新页、后关旧页」：关旧页统一推迟到新页 onOpen（onOpened 回调），此时新容器已全屏化（遮罩铺满），
+    // 旧页在下层 detach 不露底层。移动端 Modal.open 非同步挂载，若 open 后立即 closeSelf 会在新页挂载前露底。
+    { label: t("nav.entry"), icon: "pencil", page: "entry", run: (s) => {
+      ctx.openEntry(s, void 0, closeSelf);
+    } },
+    { label: t("nav.list"), icon: "list", page: "list", run: (s) => {
+      ctx.openList(void 0, s, void 0, void 0, void 0, closeSelf);
+    } },
+    { label: t("nav.accounts"), icon: "wallet", page: "balance", run: (s) => {
+      ctx.openBalance(s, closeSelf);
+    } },
+    { label: t("nav.dashboard"), icon: "bar-chart-2", page: "report", run: (s) => {
+      ctx.openReport(s, closeSelf);
+    } },
+    { label: t("nav.settings"), icon: "settings", page: "settings", run: (s) => {
+      ctx.openSettings(s, closeSelf);
+    } }
+  ];
+  const visibleItems = inAppSettingsHidden ? items.filter((it) => it.page !== "settings") : items;
+  for (const it of visibleItems) {
+    const isCurrent = it.page !== void 0 && it.page === current;
+    const btn = bar.createEl("button", {
+      cls: `accounting-nav-btn${isCurrent ? " accounting-nav-current" : ""}`
+    });
+    (0, import_obsidian.setIcon)(btn, it.icon);
+    btn.createSpan({ text: it.label });
+    if (isCurrent) {
+      btn.disabled = true;
+    } else {
+      btn.onclick = () => it.run(it.page ? slideDirection(current, it.page) : void 0);
+    }
+  }
+  return bar;
+}
+function renderBackBtn(container, onClose) {
+  container.querySelectorAll(".accounting-back-btn").forEach((el) => el.remove());
+  const btn = container.createEl("button", { text: t("nav.back"), cls: "accounting-back-btn" });
+  btn.onclick = () => onClose();
+  return btn;
+}
+function renderNavOrBack(container, page, navCtx, closeSelf, drillDown) {
+  if (drillDown) renderBackBtn(container, closeSelf);
+  else if (navCtx) renderNavBar(container, page, navCtx, closeSelf);
+}
 
 // src/keyboardAvoidance.ts
-var import_obsidian = require("obsidian");
+var import_obsidian2 = require("obsidian");
 var KEYBOARD_GAP_PX = 8;
 var MIN_AVAIL_PX = 120;
 var FALLBACK_KB_TOP_RATIO = 0.55;
@@ -6518,7 +6780,7 @@ function bindKeyboardAvoidance(options) {
       document.documentElement.style.scrollPaddingBottom = "";
     }
   };
-  const isSmallScreen = () => import_obsidian.Platform.isMobile || window.innerWidth < 768;
+  const isSmallScreen = () => import_obsidian2.Platform.isMobile || window.innerWidth < 768;
   const isSoftKeyboardTarget = (el) => {
     if (el instanceof HTMLTextAreaElement) return !el.readOnly && !el.disabled;
     if (!(el instanceof HTMLInputElement)) return false;
@@ -6591,7 +6853,7 @@ function bindKeyboardAvoidance(options) {
     if (focusViewportH > 0 && window.innerHeight < focusViewportH - 2) viewportResized = true;
     if (viewportResized) return null;
     if (vvReportedShrink && !awaitingRise) return null;
-    if (!import_obsidian.Platform.isMobile || !focusViewportH) return null;
+    if (!import_obsidian2.Platform.isMobile || !focusViewportH) return null;
     return { kbTop: Math.round(window.innerHeight * FALLBACK_KB_TOP_RATIO), visTop: 0 };
   };
   const liftActive = () => {
@@ -6727,7 +6989,7 @@ var TONE = {
 function lineLevel(line) {
   return line.split(/\s+/)[1] ?? null;
 }
-var DiagLogModal = class extends import_obsidian2.Modal {
+var DiagLogModal = class extends InstantCloseModal {
   level = "ALL";
   keyword = "";
   listEl;
@@ -6736,7 +6998,7 @@ var DiagLogModal = class extends import_obsidian2.Modal {
   }
   async onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian2.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian3.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     const { contentEl } = this;
     contentEl.empty();
     bindEnterToBlur(contentEl);
@@ -6764,9 +7026,9 @@ var DiagLogModal = class extends import_obsidian2.Modal {
     exportBtn.onclick = async () => {
       try {
         const path = await exportPluginLog();
-        new import_obsidian2.Notice(`${t("diaglog.exportDone")}: ${path}`);
+        new import_obsidian3.Notice(`${t("diaglog.exportDone")}: ${path}`);
       } catch {
-        new import_obsidian2.Notice(t("diaglog.exportFail"));
+        new import_obsidian3.Notice(t("diaglog.exportFail"));
       }
     };
     this.listEl = contentEl.createDiv({ cls: "accounting-diaglog-list" });
@@ -6807,11 +7069,11 @@ var DiagLogModal = class extends import_obsidian2.Modal {
 };
 
 // src/ledgerHeader.ts
-var import_obsidian3 = require("obsidian");
-var LedgerSwitchModal = class extends import_obsidian3.Modal {
-  constructor(app, current2, ledgers, onPick) {
+var import_obsidian4 = require("obsidian");
+var LedgerSwitchModal = class extends InstantCloseModal {
+  constructor(app, current, ledgers, onPick) {
     super(app);
-    this.current = current2;
+    this.current = current;
     this.ledgers = ledgers;
     this.onPick = onPick;
   }
@@ -6880,8 +7142,8 @@ function mountLedgerPill(modalEl, app, adapter, alias, onPick) {
 }
 
 // src/ledgerPasswordModal.ts
-var import_obsidian4 = require("obsidian");
-var LedgerPasswordModal = class extends import_obsidian4.Modal {
+var import_obsidian5 = require("obsidian");
+var LedgerPasswordModal = class extends InstantCloseModal {
   constructor(app, props, onSubmit, onCancel) {
     super(app);
     this.props = props;
@@ -6894,7 +7156,7 @@ var LedgerPasswordModal = class extends import_obsidian4.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian4.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian5.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     const title = this.props.mode === "unlock" ? t("settings.password.unlockTitle", { name: this.props.alias }) : this.props.mode === "set" ? t("settings.password.setTitle") : this.props.mode === "change" ? t("settings.password.changeTitle") : t("settings.password.removeTitle");
     contentEl.createEl("h2", { text: title });
     if (this.props.mode === "unlock") {
@@ -7016,127 +7278,9 @@ var import_obsidian13 = require("obsidian");
 // src/accountActionModal.ts
 var import_obsidian8 = require("obsidian");
 
-// src/navBar.ts
-var import_obsidian5 = require("obsidian");
-var inAppSettingsHidden = false;
-function setInAppSettingsHidden(hidden) {
-  inAppSettingsHidden = hidden;
-}
-function isInAppSettingsHidden() {
-  return inAppSettingsHidden;
-}
-function navIndex(p) {
-  switch (p) {
-    case "entry":
-      return 0;
-    case "list":
-    case "detail":
-      return 1;
-    case "balance":
-      return 2;
-    case "report":
-      return 3;
-    case "settings":
-      return 4;
-  }
-}
-function slideDirection(from, to) {
-  return navIndex(to) >= navIndex(from) ? "right" : "left";
-}
-function prepareModalContainer(container) {
-  container.addClass("accounting-app");
-  container.style.transition = "none";
-  container.style.animation = "none";
-  container.style.transform = "none";
-  container.style.position = "fixed";
-  container.style.inset = "0";
-  container.style.width = "100vw";
-  container.style.height = "100vh";
-  container.style.maxWidth = "100vw";
-  container.style.maxHeight = "100vh";
-  container.style.overflow = "hidden";
-  const modalEl = container.querySelector(".modal");
-  if (modalEl) {
-    const m = modalEl;
-    m.style.transition = "none";
-    m.style.animation = "none";
-    m.style.transform = "none";
-    m.style.width = "100vw";
-    m.style.height = "100vh";
-    m.style.maxWidth = "100vw";
-    m.style.maxHeight = "100vh";
-    m.style.borderRadius = "0";
-    m.style.margin = "0";
-    m.style.overflow = "hidden";
-  }
-}
-function slideClass(slide) {
-  if (!slide) return void 0;
-  return slide === "right" ? "accounting-slide-right" : "accounting-slide-left";
-}
-function presetModalChrome(modalEl, containerEl) {
-  modalEl.addClass("accounting-fullscreen");
-  if (!import_obsidian5.Platform.isMobile) modalEl.addClass("accounting-desktop");
-  containerEl.addClass("accounting-app");
-  const m = modalEl;
-  const c = containerEl;
-  m.style.animation = "none";
-  m.style.transition = "none";
-  c.style.animation = "none";
-  c.style.transition = "none";
-}
-function renderNavBar(container, current2, ctx, closeSelf) {
-  container.querySelectorAll(".accounting-nav-bar").forEach((el) => el.remove());
-  const bar = container.createDiv({ cls: "accounting-nav-bar" });
-  const items = [
-    // 切换一律「先开新页、后关旧页」：关旧页统一推迟到新页 onOpen（onOpened 回调），此时新容器已全屏化（遮罩铺满），
-    // 旧页在下层 detach 不露底层。移动端 Modal.open 非同步挂载，若 open 后立即 closeSelf 会在新页挂载前露底。
-    { label: t("nav.entry"), icon: "pencil", page: "entry", run: (s) => {
-      ctx.openEntry(s, void 0, closeSelf);
-    } },
-    { label: t("nav.list"), icon: "list", page: "list", run: (s) => {
-      ctx.openList(void 0, s, void 0, void 0, void 0, closeSelf);
-    } },
-    { label: t("nav.accounts"), icon: "wallet", page: "balance", run: (s) => {
-      ctx.openBalance(s, closeSelf);
-    } },
-    { label: t("nav.dashboard"), icon: "bar-chart-2", page: "report", run: (s) => {
-      ctx.openReport(s, closeSelf);
-    } },
-    { label: t("nav.settings"), icon: "settings", page: "settings", run: (s) => {
-      ctx.openSettings(s, closeSelf);
-    } }
-  ];
-  const visibleItems = inAppSettingsHidden ? items.filter((it) => it.page !== "settings") : items;
-  for (const it of visibleItems) {
-    const isCurrent = it.page !== void 0 && it.page === current2;
-    const btn = bar.createEl("button", {
-      cls: `accounting-nav-btn${isCurrent ? " accounting-nav-current" : ""}`
-    });
-    (0, import_obsidian5.setIcon)(btn, it.icon);
-    btn.createSpan({ text: it.label });
-    if (isCurrent) {
-      btn.disabled = true;
-    } else {
-      btn.onclick = () => it.run(it.page ? slideDirection(current2, it.page) : void 0);
-    }
-  }
-  return bar;
-}
-function renderBackBtn(container, onClose) {
-  container.querySelectorAll(".accounting-back-btn").forEach((el) => el.remove());
-  const btn = container.createEl("button", { text: t("nav.back"), cls: "accounting-back-btn" });
-  btn.onclick = () => onClose();
-  return btn;
-}
-function renderNavOrBack(container, page, navCtx, closeSelf, drillDown) {
-  if (drillDown) renderBackBtn(container, closeSelf);
-  else if (navCtx) renderNavBar(container, page, navCtx, closeSelf);
-}
-
 // src/accountPropertiesModal.ts
 var import_obsidian6 = require("obsidian");
-var AccountPropertiesModal = class extends import_obsidian6.Modal {
+var AccountPropertiesModal = class extends InstantCloseModal {
   constructor(app, adapter, account, accounts, categories, accountTypeSettings, onSaved) {
     super(app);
     this.adapter = adapter;
@@ -7398,7 +7542,7 @@ var AccountPropertiesModal = class extends import_obsidian6.Modal {
         accounts: this.accounts.map((a) => a.id === this.account.id ? updated : a),
         categories: this.categories
       });
-      new import_obsidian6.Notice(t("account.properties.savedNotif"));
+      new import_obsidian6.Notice(t("account.properties.savedNotif"), 2e3);
       this.account = updated;
       this.onSaved();
       this.refillFrom(this.account);
@@ -7425,7 +7569,7 @@ function fmtTime(iso) {
 
 // src/accountMergeModal.ts
 var import_obsidian7 = require("obsidian");
-var AccountMergeModal = class extends import_obsidian7.Modal {
+var AccountMergeModal = class extends InstantCloseModal {
   constructor(app, adapter, source, allAccounts, onDone) {
     super(app);
     this.adapter = adapter;
@@ -7515,7 +7659,7 @@ var AccountMergeModal = class extends import_obsidian7.Modal {
 };
 
 // src/accountActionModal.ts
-var AccountActionModal = class extends import_obsidian8.Modal {
+var AccountActionModal = class extends InstantCloseModal {
   constructor(app, adapter, account, accounts, categories, accountTypeSettings, navCtx, onSaved, closeSelf) {
     super(app);
     this.adapter = adapter;
@@ -7533,24 +7677,24 @@ var AccountActionModal = class extends import_obsidian8.Modal {
     this.modalEl.addClass("accounting-sub-modal");
     if (!import_obsidian8.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.createEl("div", { text: this.account.name, cls: "accounting-action-title" });
-    const list = contentEl.createDiv({ cls: "accounting-action-list" });
-    const entryItem = list.createEl("button", { cls: "accounting-action-item" });
-    entryItem.createEl("span", { text: t("account.action.entry"), cls: "accounting-action-item-text" });
-    entryItem.title = t("account.action.entryHint");
+    const grid = contentEl.createDiv({ cls: "accounting-action-grid" });
+    const tile = (icon, label) => {
+      const btn = grid.createEl("button", { cls: "accounting-action-tile" });
+      btn.createEl("span", { text: icon, cls: "accounting-action-tile-icon" });
+      btn.createEl("span", { text: label, cls: "accounting-action-tile-text" });
+      return btn;
+    };
+    const entryItem = tile("\u270F\uFE0F", t("account.action.entry"));
     entryItem.onclick = () => {
       this.close();
       this.navCtx.openEntry(slideDirection("balance", "entry"), this.account.id, this.closeSelf);
     };
-    const txItem = list.createEl("button", { cls: "accounting-action-item" });
-    txItem.createEl("span", { text: t("account.action.viewTx"), cls: "accounting-action-item-text" });
-    txItem.title = t("account.action.viewTxHint");
+    const txItem = tile("\u{1F4CB}", t("account.action.viewTx"));
     txItem.onclick = () => {
       this.close();
       this.navCtx.openList(this.account.id, void 0, true, void 0, this.onSaved);
     };
-    const propItem = list.createEl("button", { cls: "accounting-action-item" });
-    propItem.createEl("span", { text: t("account.action.viewProps"), cls: "accounting-action-item-text" });
-    propItem.title = t("account.action.viewPropsHint");
+    const propItem = tile("\u2139\uFE0F", t("account.action.viewProps"));
     propItem.onclick = () => {
       this.close();
       new AccountPropertiesModal(
@@ -7563,17 +7707,14 @@ var AccountActionModal = class extends import_obsidian8.Modal {
         this.onSaved
       ).open();
     };
-    const toggleActiveItem = list.createEl("button", { cls: "accounting-action-item" });
     const nextActive = !this.account.active;
-    toggleActiveItem.createEl("span", { text: nextActive ? t("account.action.enable") : t("account.action.hide"), cls: "accounting-action-item-text" });
-    toggleActiveItem.title = nextActive ? t("account.action.enableHint") : t("account.action.hideHint");
+    const toggleActiveItem = tile(nextActive ? "\u{1F441}\uFE0F" : "\u{1F648}", nextActive ? t("account.action.enable") : t("account.action.hide"));
     toggleActiveItem.onclick = () => {
+      if (!nextActive && !confirm(t("account.action.hideConfirm", { name: this.account.name }))) return;
       void this.toggleAccountActive(nextActive);
     };
     if (this.accounts.filter((a) => a.id !== this.account.id).length > 0) {
-      const mergeItem = list.createEl("button", { cls: "accounting-action-item" });
-      mergeItem.createEl("span", { text: t("account.action.merge"), cls: "accounting-action-item-text" });
-      mergeItem.title = t("account.action.mergeHint");
+      const mergeItem = tile("\u21C4", t("account.action.merge"));
       mergeItem.onclick = () => {
         this.close();
         new AccountMergeModal(this.app, this.adapter, this.account, this.accounts, this.onSaved).open();
@@ -7597,7 +7738,7 @@ var AccountActionModal = class extends import_obsidian8.Modal {
         accounts: meta.accounts.map((a) => a.id === this.account.id ? { ...a, active } : a),
         categories: meta.categories
       });
-      new import_obsidian8.Notice(active ? t("account.action.enabledNotif", { name: target.name }) : t("account.action.hiddenNotif", { name: target.name }));
+      new import_obsidian8.Notice(active ? t("account.action.enabledNotif", { name: target.name }) : t("account.action.hiddenNotif", { name: target.name }), 2e3);
       this.close();
       this.onSaved();
     } catch (err) {
@@ -7611,7 +7752,7 @@ var AccountActionModal = class extends import_obsidian8.Modal {
 
 // src/accountCreateModal.ts
 var import_obsidian9 = require("obsidian");
-var AccountCreateModal = class extends import_obsidian9.Modal {
+var AccountCreateModal = class extends InstantCloseModal {
   constructor(app, adapter, accounts, categories, accountTypeSettings, onSaved) {
     super(app);
     this.adapter = adapter;
@@ -7842,7 +7983,7 @@ var AccountCreateModal = class extends import_obsidian9.Modal {
         accounts: [...this.accounts, newAccount],
         categories: this.categories
       });
-      new import_obsidian9.Notice(t("account.createdNotif", { name }));
+      new import_obsidian9.Notice(t("account.createdNotif", { name }), 2e3);
       this.onSaved();
       this.close();
     } catch (err) {
@@ -7858,7 +7999,7 @@ var AccountCreateModal = class extends import_obsidian9.Modal {
 
 // src/accountTargetModal.ts
 var import_obsidian10 = require("obsidian");
-var AccountTargetModal = class extends import_obsidian10.Modal {
+var AccountTargetModal = class extends InstantCloseModal {
   constructor(app, adapter, spec, existingTarget, allTargets, onSaved) {
     super(app);
     this.adapter = adapter;
@@ -7877,15 +8018,15 @@ var AccountTargetModal = class extends import_obsidian10.Modal {
     if (!import_obsidian10.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.addClass("accounting-adjust-modal");
     contentEl.createDiv({ text: t("accountsPlan.editTitle", { name: this.spec.name }), cls: "accounting-adjust-title" });
-    const current2 = contentEl.createDiv({ cls: "accounting-adjust-current" });
-    current2.setText(
+    const current = contentEl.createDiv({ cls: "accounting-adjust-current" });
+    current.setText(
       t("accountsPlan.currentBalance", {
         amt: formatMoney(this.spec.current, this.spec.baseCurrency),
         cur: this.spec.baseCurrency
       })
     );
     if (this.spec.kind === "account" && this.spec.currency !== this.spec.baseCurrency && this.spec.native != null) {
-      current2.createSpan({ text: ` \xB7 ${formatMoney(this.spec.native, this.spec.currency)} ${this.spec.currency}` });
+      current.createSpan({ text: ` \xB7 ${formatMoney(this.spec.native, this.spec.currency)} ${this.spec.currency}` });
     }
     const row = contentEl.createDiv({ cls: "accounting-adjust-row" });
     row.createEl("label", {
@@ -7914,7 +8055,8 @@ var AccountTargetModal = class extends import_obsidian10.Modal {
     if (this.existingTarget !== void 0) {
       const remove = footer.createEl("button", {
         text: t("accountsPlan.removeTarget"),
-        cls: "accounting-btn-danger"
+        // 弱化：与取消/保存同视觉档（2026-12-22 删除钮弱化口径），confirm 把关
+        cls: "accounting-btn-secondary"
       });
       remove.onclick = () => void this.remove();
     }
@@ -8073,8 +8215,8 @@ function createDateField(opts) {
 }
 
 // src/adjustBalanceModal.ts
-var AdjustBalanceModal = class extends import_obsidian11.Modal {
-  constructor(app, adapter, account, currentBalance, accounts, categories, onSubmitted) {
+var AdjustBalanceModal = class extends InstantCloseModal {
+  constructor(app, adapter, account, currentBalance, accounts, categories, onSubmitted, opts) {
     super(app);
     this.adapter = adapter;
     this.account = account;
@@ -8082,6 +8224,7 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
     this.accounts = accounts;
     this.categories = categories;
     this.onSubmitted = onSubmitted;
+    this.opts = opts;
   }
   targetEl;
   noteEl;
@@ -8091,6 +8234,9 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
   keyboardAvoidance;
   adjustCat = t("seed.category.adjust");
   selectedCategory = this.adjustCat;
+  /** 用户是否人工改过分类下拉：改过即以人工为准（方向自动跳默认不再覆盖），
+   *  仅当方向翻转使所选分类不再属于新方向时才回落方向默认。 */
+  manualCategory = false;
   /** 交易时间（datetime-local 表单值）；默认当前时刻，提交时转本地偏移 ISO 写入 ts */
   tsValue = nowDatetimeLocal();
   onOpen() {
@@ -8101,7 +8247,7 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
     contentEl.addClass("accounting-adjust-modal");
     const titleRow = contentEl.createDiv({ cls: "accounting-adjust-title-row" });
     titleRow.createEl("div", {
-      text: t("adjust.title", { name: this.account.name }),
+      text: t("adjust.title", { name: this.opts?.displayName ?? this.account.name }),
       cls: "accounting-adjust-title"
     });
     appendHeaderHelp(titleRow, {
@@ -8130,6 +8276,7 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
     categoryRow.createEl("label", { text: t("entry.field.category"), cls: "accounting-adjust-label" });
     this.categoryEl = categoryRow.createEl("select", { cls: "accounting-adjust-input" });
     this.categoryEl.addEventListener("change", () => {
+      this.manualCategory = true;
       this.selectedCategory = this.categoryEl.value;
     });
     this.renderCategoryOptions();
@@ -8185,7 +8332,15 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
     }
     this.renderCategoryOptions();
   }
-  /** 按当前差额方向重算分类下拉可选项；方向翻转时把所选分类回落到「余额调整」 */
+  /** 方向默认分类：调增跳「投资收益」（seed.category.investment）、调减跳「投资亏损」——
+   *  账本里存在同名的该方向可见分类才跳，缺失回落「余额调整」（不静默新建分类）。 */
+  defaultCategoryFor(flow) {
+    const wanted = flow === "income" ? t("seed.category.investment") : t("adjust.investLossCategory");
+    const exists = this.categories.some((c) => c.flow === flow && c.active !== false && c.name === wanted);
+    return exists ? wanted : this.adjustCat;
+  }
+  /** 按当前差额方向重算分类下拉可选项；未人工改过分类时按方向自动跳默认
+   *  （调增→投资收益、调减→投资亏损，缺失/差额 0 回落「余额调整」）；人工改过以人工为准。 */
   renderCategoryOptions() {
     if (!this.categoryEl) return;
     const res = evaluateAmount(this.targetEl.value);
@@ -8196,6 +8351,12 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
     for (const cat of opts) {
       const o = this.categoryEl.createEl("option", { text: cat.name });
       o.value = cat.name;
+    }
+    if (this.manualCategory) {
+      const stillValid = this.selectedCategory === this.adjustCat || this.categories.some((c) => c.flow === flow && c.active !== false && c.name === this.selectedCategory);
+      if (!stillValid) this.selectedCategory = this.defaultCategoryFor(flow);
+    } else {
+      this.selectedCategory = delta === 0 ? this.adjustCat : this.defaultCategoryFor(flow);
     }
     this.selectedCategory = resolveAdjustCategory(this.selectedCategory, this.categories, flow, this.adjustCat);
     this.categoryEl.value = this.selectedCategory;
@@ -8239,7 +8400,8 @@ var AdjustBalanceModal = class extends import_obsidian11.Modal {
       await this.ensureCategory();
     }
     const userNote = this.noteEl.value.trim();
-    const noteText = `${this.adjustCat} ${this.currentBalance.toFixed(2)}\u2192${target.toFixed(2)}${userNote ? "\uFF5C" + userNote : ""}`;
+    const notePrefix = this.opts?.merged ? `${this.adjustCat} ${t("adjust.mergedNoteTag")}` : this.adjustCat;
+    const noteText = `${notePrefix} ${this.currentBalance.toFixed(2)}\u2192${target.toFixed(2)}${userNote ? "\uFF5C" + userNote : ""}`;
     const now = nowISO();
     const ev = {
       op: "upsert",
@@ -8282,22 +8444,27 @@ function renderStatCard(parent, label, value, valueCls) {
 }
 
 // src/expectedYieldView.ts
-var YIELD_SORT_OPTIONS = [
-  { key: "amount", dir: -1, i18nKey: "report.expectedYield.sortAmount" },
-  { key: "principal", dir: -1, i18nKey: "report.expectedYield.sortPrincipal" },
-  { key: "rate", dir: -1, i18nKey: "report.expectedYield.sortRate" },
-  { key: "name", dir: 1, i18nKey: "report.expectedYield.sortName" }
-];
+var YIELD_COL_LABELS = {
+  name: "report.expectedYield.colAccount",
+  principal: "report.expectedYield.colPrincipal",
+  rate: "report.expectedYield.colRate",
+  amount: "report.expectedYield.colAmount"
+};
+var defaultSortDir = (key) => key === "name" ? 1 : -1;
+var fmtBaseInt = (n) => n.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+var DIST_META = {
+  rate: { titleKey: "report.expectedYield.rateDist", tabKey: "report.expectedYield.distTabRate" },
+  risk: { titleKey: "report.expectedYield.riskDist", tabKey: "report.expectedYield.distTabRisk" },
+  liquidity: { titleKey: "report.expectedYield.liquidityDist", tabKey: "report.expectedYield.distTabLiquidity" }
+};
 function createExpectedYieldState() {
-  return { sortKey: "amount", distOpen: /* @__PURE__ */ new Set() };
+  return { sortKey: "amount", sortDir: -1, distDim: "rate", distOpen: false };
 }
 function renderExpectedYieldView(container, ctx, state) {
-  closeYieldSortMenu();
-  const view = container.createDiv({ cls: "accounting-yield-view" });
+  const view = container.createDiv();
+  if (ctx.fixedContainer) ctx.fixedContainer.addClass("accounting-yield-view");
+  else view.addClass("accounting-yield-view");
   new ExpectedYieldRenderer(view, ctx, state).render();
-}
-function closeYieldSortMenu() {
-  document.body.querySelectorAll(".accounting-sort-overlay").forEach((el) => el.detach());
 }
 var ExpectedYieldRenderer = class {
   constructor(container, ctx, state) {
@@ -8317,32 +8484,25 @@ var ExpectedYieldRenderer = class {
       return;
     }
     const pct = (r) => r == null ? "\u2014" : `${(r * 100).toFixed(2)}%`;
-    const cards = container.createDiv({ cls: "accounting-stat-cards" });
-    renderStatCard(cards, t("report.expectedYield.totalIncome"), formatMoney(report.totalIncome, ctx.baseCurrency), "accounting-stat-income");
-    renderStatCard(cards, t("report.expectedYield.totalCost"), formatMoney(report.totalCost, ctx.baseCurrency), "accounting-stat-expense");
-    renderStatCard(
-      cards,
-      t("report.expectedYield.netExpected"),
-      formatMoney(report.netExpected, ctx.baseCurrency),
-      report.netExpected < 0 ? "accounting-stat-expense" : "accounting-stat-income"
-    );
-    const weighted = cards.createDiv({ cls: "accounting-stat-card accounting-stat-card-wide" });
-    const rates = weighted.createDiv({ cls: "accounting-yield-rates" });
-    const rateCell = (label, rate, valueCls) => {
-      const cell = rates.createDiv({ cls: "accounting-yield-rate" });
-      cell.createEl("div", { text: label, cls: "accounting-yield-rate-label" });
-      cell.createEl("div", { text: pct(rate), cls: `accounting-yield-rate-value ${valueCls}` });
+    const netNeg = report.netExpected < 0;
+    const host = ctx.fixedContainer ?? this.container;
+    const hero = host.createDiv({ cls: `accounting-yield-hero${netNeg ? " accounting-yield-hero--neg" : ""}` });
+    const heroCell = (row, label, value, valueCls) => {
+      const cell = row.createDiv({ cls: "accounting-yield-hero-cell" });
+      cell.createEl("div", { text: label, cls: "accounting-yield-hero-cell-label" });
+      cell.createEl("div", { text: value, cls: `accounting-yield-hero-cell-value ${valueCls}` });
     };
-    rateCell(t("report.expectedYield.income"), report.weightedIncomeRate, "accounting-stat-income");
-    rateCell(t("report.expectedYield.cost"), report.weightedCostRate, "accounting-stat-expense");
-    rateCell(
-      t("report.expectedYield.net"),
-      report.weightedNetRate,
-      report.weightedNetRate != null && report.weightedNetRate < 0 ? "accounting-stat-expense" : "accounting-stat-income"
-    );
-    const sortOpt = YIELD_SORT_OPTIONS.find((o) => o.key === this.state.sortKey);
-    const sortKey = sortOpt?.key ?? "amount";
-    const dir = sortOpt?.dir ?? -1;
+    const amountRow = hero.createDiv({ cls: "accounting-yield-hero-row" });
+    heroCell(amountRow, t("report.expectedYield.totalIncome"), fmtBaseInt(report.totalIncome), "accounting-stat-income");
+    heroCell(amountRow, t("report.expectedYield.totalCost"), fmtBaseInt(report.totalCost), "accounting-stat-expense");
+    heroCell(amountRow, t("report.expectedYield.netExpected"), fmtBaseInt(report.netExpected), netNeg ? "accounting-stat-expense" : "accounting-stat-income");
+    const rateRow = hero.createDiv({ cls: "accounting-yield-hero-row accounting-yield-hero-row--sub" });
+    heroCell(rateRow, t("report.expectedYield.income"), pct(report.weightedIncomeRate), "accounting-stat-income");
+    heroCell(rateRow, t("report.expectedYield.cost"), pct(report.weightedCostRate), "accounting-stat-expense");
+    heroCell(rateRow, t("report.expectedYield.net"), pct(report.weightedNetRate), report.weightedNetRate != null && report.weightedNetRate < 0 ? "accounting-stat-expense" : "accounting-stat-income");
+    appendHeaderHelp(hero, { detail: t("report.expectedYield.helpDetail", { cur: ctx.baseCurrency }) });
+    const sortKey = this.state.sortKey;
+    const dir = this.state.sortDir;
     const sortGroups = (gs) => [...gs].sort((a, b) => {
       if (sortKey === "name") return dir * a.name.localeCompare(b.name, "zh");
       const va = sortKey === "principal" ? a.principalTotal : sortKey === "rate" ? a.weightedRate ?? Number.NEGATIVE_INFINITY : a.subtotal;
@@ -8352,12 +8512,14 @@ var ExpectedYieldRenderer = class {
     const now = /* @__PURE__ */ new Date();
     const todayMs = Date.parse(localDateStartISO(now.getFullYear(), now.getMonth() + 1, now.getDate()));
     const activeBuckets = report.rateBuckets.filter((b) => b.incomePrincipal > 0 || b.costPrincipal > 0);
-    if (activeBuckets.length > 0) this.renderDistSection(activeBuckets, "report.expectedYield.rateDist");
     const activeRiskBuckets = report.riskLevelBuckets.filter((b) => b.incomePrincipal > 0 || b.costPrincipal > 0);
-    if (activeRiskBuckets.length > 0) this.renderDistSection(activeRiskBuckets, "report.expectedYield.riskDist");
     const activeLiquidityBuckets = report.liquidityLevelBuckets.filter((b) => b.incomePrincipal > 0 || b.costPrincipal > 0);
-    if (activeLiquidityBuckets.length > 0) this.renderDistSection(activeLiquidityBuckets, "report.expectedYield.liquidityDist");
-    this.renderSortBar();
+    const distDims = [
+      { key: "rate", buckets: activeBuckets },
+      { key: "risk", buckets: activeRiskBuckets },
+      { key: "liquidity", buckets: activeLiquidityBuckets }
+    ];
+    if (distDims.some((d) => d.buckets.length > 0)) this.renderDistSection(distDims);
     const renderYieldRows = (tbl, g) => {
       const onGroupClick = () => {
         const acct = this.ctx.accounts.find((a) => a.id === g.accountId);
@@ -8368,55 +8530,81 @@ var ExpectedYieldRenderer = class {
         const row = tbl.createDiv({ cls: "accounting-yield-group" });
         const nameEl = row.createDiv({ cls: "accounting-yield-cell accounting-yield-cell-account" });
         const nm = nameEl.createDiv({ cls: "accounting-yield-name" });
+        nm.createEl("span", { text: "\u2756 ", cls: "accounting-yield-indent accounting-yield-indent-merged" });
         nm.createEl("span", { text: g.name });
-        nm.createEl("span", { text: t("report.expectedYield.mergedTag"), cls: "accounting-yield-merged" });
-        row.createEl("span", { text: formatMoneyInt(g.principalTotal, this.ctx.baseCurrency), cls: "accounting-yield-cell accounting-yield-cell-principal" });
-        row.createEl("span", { text: pct(g.weightedRate), cls: "accounting-yield-cell accounting-yield-cell-rate" });
+        const mergedTagRow = nameEl.createDiv({ cls: "accounting-yield-badges" });
+        mergedTagRow.createSpan({ text: "\u2756 ", cls: "accounting-yield-indent accounting-yield-indent-ghost" });
+        mergedTagRow.createSpan({ text: t("common.mergedTag"), cls: "accounting-yield-merged" });
+        row.createEl("span", { text: fmtBaseInt(g.principalTotal), cls: "accounting-yield-cell accounting-yield-cell-principal" });
         row.createEl("span", {
-          text: formatMoneyInt(g.subtotal, this.ctx.baseCurrency),
-          cls: `accounting-yield-cell accounting-yield-cell-amount${g.subtotal < 0 ? " accounting-yield-cell-amount-cost" : ""}`
+          text: pct(g.weightedRate == null ? void 0 : Math.abs(g.weightedRate)),
+          cls: "accounting-yield-cell accounting-yield-cell-rate"
+        });
+        row.createEl("span", {
+          text: fmtBaseInt(Math.abs(g.subtotal)),
+          cls: `accounting-yield-cell accounting-yield-cell-amount${g.subtotal < 0 ? " accounting-yield-cell-amount-cost" : " accounting-yield-cell-amount-income"}`
         });
         if (g.parentItem) this.renderItem(tbl, g.parentItem, todayMs, "main");
         for (const item of g.items) this.renderItem(tbl, item, todayMs, "child");
-        nm.style.cursor = "pointer";
-        nm.onclick = onGroupClick;
+        row.style.cursor = "pointer";
+        row.onclick = onGroupClick;
       } else if (g.parentItem) {
         const pi = g.parentItem;
         const row = tbl.createDiv({ cls: "accounting-yield-group" });
         const nameEl = row.createDiv({ cls: "accounting-yield-cell accounting-yield-cell-account" });
         const nm = nameEl.createDiv({ cls: "accounting-yield-name" });
+        nm.createEl("span", { text: "\u25C7 ", cls: "accounting-yield-indent accounting-yield-indent-regular" });
         nm.createEl("span", { text: pi.name });
-        this.appendLevelBadges(nm, pi.riskLevel, pi.liquidityLevel);
-        row.createEl("span", { text: formatMoneyInt(pi.principal, this.ctx.baseCurrency), cls: "accounting-yield-cell accounting-yield-cell-principal" });
+        const badgesRow = nameEl.createDiv({ cls: "accounting-yield-badges" });
+        badgesRow.createSpan({ text: "\u25C7 ", cls: "accounting-yield-indent accounting-yield-indent-ghost" });
+        this.appendLevelBadges(badgesRow, pi.riskLevel, pi.liquidityLevel);
+        row.createEl("span", { text: fmtBaseInt(pi.principal), cls: "accounting-yield-cell accounting-yield-cell-principal" });
         row.createEl("span", { text: pct(pi.expectedRate), cls: "accounting-yield-cell accounting-yield-cell-rate" });
         row.createEl("span", {
-          text: pi.annualAmount == null ? "\u2014" : formatMoneyInt(pi.annualAmount, this.ctx.baseCurrency),
+          text: pi.annualAmount == null ? "\u2014" : fmtBaseInt(pi.annualAmount),
           cls: `accounting-yield-cell accounting-yield-cell-amount accounting-yield-cell-amount-${pi.direction}`
         });
-        nm.style.cursor = "pointer";
-        nm.onclick = onGroupClick;
+        row.style.cursor = "pointer";
+        row.onclick = onGroupClick;
       }
     };
-    const renderYieldTable = (title, tbl) => {
-      container.createDiv({ text: title, cls: "accounting-yield-table-title" });
+    const renderYieldTable = (tbl) => {
       const table = container.createDiv({ cls: "accounting-yield-table" });
       const thead = table.createDiv({ cls: "accounting-yield-head" });
-      thead.createEl("span", { text: t("report.expectedYield.colAccount"), cls: "accounting-yield-cell accounting-yield-cell-account" });
-      thead.createEl("span", { text: t("report.expectedYield.colPrincipal"), cls: "accounting-yield-cell accounting-yield-cell-principal" });
-      thead.createEl("span", { text: t("report.expectedYield.colRate"), cls: "accounting-yield-cell accounting-yield-cell-rate" });
-      thead.createEl("span", { text: t("report.expectedYield.colAmount"), cls: "accounting-yield-cell accounting-yield-cell-amount" });
+      const renderHeadCell = (key, extraCls) => {
+        const active = this.state.sortKey === key;
+        const cell = thead.createEl("span", { cls: `accounting-yield-cell accounting-yield-cell-sort ${extraCls}` });
+        cell.createSpan({ text: t(YIELD_COL_LABELS[key]) });
+        cell.createSpan({
+          text: this.state.sortDir === 1 ? "\u2191" : "\u2193",
+          cls: `accounting-yield-sort-arrow${active ? " accounting-yield-sort-arrow-active" : ""}`
+        });
+        cell.onclick = () => {
+          if (this.state.sortKey === key) this.state.sortDir = this.state.sortDir === 1 ? -1 : 1;
+          else {
+            this.state.sortKey = key;
+            this.state.sortDir = defaultSortDir(key);
+          }
+          this.ctx.rerender();
+        };
+      };
+      renderHeadCell("name", "accounting-yield-cell-account");
+      renderHeadCell("principal", "accounting-yield-cell-principal");
+      renderHeadCell("rate", "accounting-yield-cell-rate");
+      renderHeadCell("amount", "accounting-yield-cell-amount");
       for (const g of sortGroups(tbl.groups)) renderYieldRows(table, g);
       const totalRow = table.createDiv({ cls: "accounting-yield-total" });
       totalRow.createEl("span", { text: t("report.expectedYield.total"), cls: "accounting-yield-cell accounting-yield-cell-account" });
-      totalRow.createEl("span", { text: formatMoneyInt(tbl.principalTotal, this.ctx.baseCurrency), cls: "accounting-yield-cell accounting-yield-cell-principal" });
+      totalRow.createEl("span", { text: fmtBaseInt(tbl.principalTotal), cls: "accounting-yield-cell accounting-yield-cell-principal" });
       totalRow.createEl("span", { text: pct(tbl.weightedRate), cls: "accounting-yield-cell accounting-yield-cell-rate" });
       totalRow.createEl("span", {
-        text: formatMoneyInt(tbl.annualTotal, this.ctx.baseCurrency),
+        text: fmtBaseInt(tbl.annualTotal),
         cls: `accounting-yield-cell accounting-yield-cell-amount accounting-yield-cell-amount-${tbl.direction}`
       });
     };
-    if (report.tables.income) renderYieldTable(t("report.expectedYield.assetTable"), report.tables.income);
-    if (report.tables.cost) renderYieldTable(t("report.expectedYield.costTable"), report.tables.cost);
+    if (report.tables.income) renderYieldTable(report.tables.income);
+    if (report.tables.income && report.tables.cost) container.createDiv({ cls: "accounting-yield-table-divider" });
+    if (report.tables.cost) renderYieldTable(report.tables.cost);
   }
   /**
    * 等级/收益率分布图共用 section（core buckets 单一真源，与桌面预估视图同数据）：
@@ -8424,29 +8612,48 @@ var ExpectedYieldRenderer = class {
    * 默认收纳只显示头行，点整条头行切换展开；SVG 按滚动容器宽度预先画好，折叠仅切显隐
    * （重开弹窗回到收纳态）。金额与占比**直接标在柱端**（紧凑金额 + 占比两行），无点击展开。
    */
-  renderDistSection(buckets, titleKey) {
-    const section = this.container.createDiv({ cls: "accounting-section" });
+  /** 单张分布卡（三维度合并）：折叠头 = 当前维度标题 + 图例（只 1 份，原三头重复 3 份）；
+   *  展开体 = 维度切换 3 段 + 当前维度柱图（renderBucketSvg 绘图内核不变）。切维度走 ctx.rerender
+   *  （状态在 host 持有，重渲后按 distDim/distOpen 复原）；无数据维度禁用占位（三段宽度稳定）。 */
+  renderDistSection(dims) {
+    const host = this.ctx.fixedContainer ?? this.container;
+    const section = host.createDiv({ cls: "accounting-section" });
     const head = section.createDiv({ cls: "accounting-group-head accounting-yield-dist-head" });
-    const title = head.createEl("span", { text: t(titleKey), cls: "accounting-group-head-title" });
+    const title = head.createEl("span", { text: t(DIST_META[this.state.distDim].titleKey), cls: "accounting-group-head-title" });
     const legend = head.createEl("span", { cls: "accounting-yield-legend" });
     legend.createSpan({ text: t("report.expectedYield.income"), cls: "accounting-yield-leg-income" });
     legend.createSpan({ text: t("report.expectedYield.cost"), cls: "accounting-yield-leg-cost" });
     const body = section.createDiv();
-    const open = this.state.distOpen.has(titleKey);
-    body.style.display = open ? "" : "none";
-    this.renderBucketSvg(body, buckets, this.container.clientWidth);
-    if (open) head.addClass("is-open");
+    body.style.display = this.state.distOpen ? "" : "none";
+    if (this.state.distOpen) head.addClass("is-open");
     head.onclick = () => {
-      if (this.state.distOpen.has(titleKey)) {
-        this.state.distOpen.delete(titleKey);
-        body.style.display = "none";
-        head.removeClass("is-open");
-      } else {
-        this.state.distOpen.add(titleKey);
-        body.style.display = "";
-        head.addClass("is-open");
-      }
+      this.state.distOpen = !this.state.distOpen;
+      body.style.display = this.state.distOpen ? "" : "none";
+      if (this.state.distOpen) head.addClass("is-open");
+      else head.removeClass("is-open");
     };
+    const tabs = body.createDiv({ cls: "accounting-yield-dist-tabs" });
+    const chart = body.createDiv();
+    for (const d of dims) {
+      const active = this.state.distDim === d.key;
+      const tab = tabs.createEl("button", {
+        text: t(DIST_META[d.key].tabKey),
+        cls: `accounting-yield-dist-tab${active ? " accounting-yield-dist-tab-active" : ""}`
+      });
+      if (d.buckets.length === 0) tab.disabled = true;
+      tab.onclick = () => {
+        if (this.state.distDim === d.key) return;
+        this.state.distDim = d.key;
+        title.setText(t(DIST_META[d.key].titleKey));
+        this.ctx.rerender();
+      };
+    }
+    const cur = dims.find((d) => d.key === this.state.distDim);
+    if (cur && cur.buckets.length > 0) {
+      this.renderBucketSvg(chart, cur.buckets, this.container.clientWidth);
+    } else {
+      chart.createEl("div", { text: t("report.noData"), cls: "accounting-empty-mini" });
+    }
   }
   /** SVG 绘制收益率区间发散柱图（零基线居中）：收益绿柱自基线向上、费率红柱向下（负值语义），
    *  横轴为带符号年化区间（左开右闭，费率负半轴）。金额与占比**直接标在柱端**（两行：紧凑金额 +
@@ -8530,84 +8737,42 @@ var ExpectedYieldRenderer = class {
       }
       text(cx, H - 6, b.label, "accounting-yield-bucket-label");
     });
-    const wrap = parent.createDiv({ cls: "accounting-trend-chart-wrap" });
+    const wrap = parent.createDiv({ cls: "accounting-trend-chart-wrap", attr: { "data-no-swipe": "" } });
     wrap.appendChild(svg);
   }
-  /** 预估收益排序栏：复用流水页排序栏样式（弱化、去边框），文字按钮 + ▾ 弹档位菜单；只读页无其他入口。 */
-  renderSortBar() {
-    const bar = this.container.createDiv({ cls: "accounting-sort-bar" });
-    bar.createSpan({ text: t("report.expectedYield.sortLabel"), cls: "accounting-sort-label" });
-    const cur = YIELD_SORT_OPTIONS.find((o) => o.key === this.state.sortKey);
-    const btn = bar.createSpan({ cls: "accounting-sort-btn", attr: { role: "button", tabindex: "0" } });
-    btn.createSpan({ text: cur ? t(cur.i18nKey) : "" });
-    btn.createSpan({ text: "\u25BE", cls: "accounting-sort-caret" });
-    const open = () => this.openSortMenu(btn);
-    btn.onclick = open;
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        open();
-      }
-    });
-  }
-  /** 排序下拉菜单：浮于 document.body（fixed，不受 .modal-content transform 影响），锚定按钮下方；点选项应用并重渲，点遮罩关闭。 */
-  openSortMenu(anchor) {
-    closeYieldSortMenu();
-    const overlay = document.body.createEl("div", { cls: "accounting-sort-overlay" });
-    overlay.onclick = () => closeYieldSortMenu();
-    const rect = anchor.getBoundingClientRect();
-    const menu = overlay.createEl("div", { cls: "accounting-sort-menu" });
-    menu.onclick = (e) => e.stopPropagation();
-    const MENU_W = 150;
-    const left = Math.min(rect.left, Math.max(8, window.innerWidth - 8 - MENU_W));
-    menu.style.left = `${left}px`;
-    menu.style.top = `${rect.bottom + 4}px`;
-    for (const opt of YIELD_SORT_OPTIONS) {
-      const active = opt.key === this.state.sortKey;
-      const item = menu.createEl("div", {
-        cls: `accounting-sort-item${active ? " accounting-sort-item-active" : ""}`,
-        text: t(opt.i18nKey)
-      });
-      item.onclick = (e) => {
-        e.stopPropagation();
-        this.state.sortKey = opt.key;
-        closeYieldSortMenu();
-        this.ctx.rerender();
-      };
-    }
-  }
-  /** 预估收益明细行（与表头/组头同 display:table 对齐）：账户列=图标+名称+风险/流动性徽章+到期 badge、
-   *  副行=到期日；本金列（外币括注原币种）/年化列/预估年金额列右对齐，窄屏本金列折叠。
-   *  icon：main=主账户 ◆ / child=子产品 ↳。 */
+  /** 预估收益明细行（与表头/组头同 display:table 对齐）：账户列固定两行——第一行=图标+名称、
+   *  第二行=风险/流动性徽章+到期 badge+到期日（统一行高，见 styles.css）；本金列（外币括注原币种）/
+   *  年化列/预估年金额列右对齐，窄屏本金列折叠。icon：main=主账户 ◆ / child=子产品 ◈。 */
   renderItem(parent, item, todayMs, icon) {
     const row = parent.createDiv({ cls: "accounting-yield-item" });
     const nameCell = row.createDiv({ cls: "accounting-yield-cell accounting-yield-cell-account" });
     const nameRow = nameCell.createDiv({ cls: "accounting-yield-name" });
-    nameRow.createSpan({ text: icon === "main" ? "\u25C6 " : "\u21B3 ", cls: "accounting-yield-indent" });
+    nameRow.createSpan({ text: icon === "main" ? "\u25C6 " : "\u25C8 ", cls: `accounting-yield-indent${icon === "main" ? " accounting-yield-indent-main" : " accounting-yield-indent-child"}` });
     nameRow.createSpan({ text: item.name });
-    this.appendLevelBadges(nameRow, item.riskLevel, item.liquidityLevel);
     const badge = this.maturityBadge(item.maturityDate, todayMs);
-    if (badge) nameRow.appendChild(badge);
-    if (item.maturityDate) {
-      const sub = nameCell.createDiv({ cls: "accounting-yield-sub" });
-      sub.textContent = item.maturityDate;
-    }
+    const badgesRow = nameCell.createDiv({ cls: "accounting-yield-badges" });
+    badgesRow.createSpan({
+      text: icon === "main" ? "\u25C6 " : "\u25C8 ",
+      cls: `accounting-yield-indent accounting-yield-indent-ghost`
+    });
+    this.appendLevelBadges(badgesRow, item.riskLevel, item.liquidityLevel);
+    if (badge) badgesRow.appendChild(badge);
     nameRow.style.cursor = "pointer";
     nameRow.onclick = () => {
       const acct = this.ctx.accounts.find((a) => a.id === item.accountId);
       if (!acct) return;
       new AccountActionModal(this.ctx.app, this.ctx.adapter, acct, this.ctx.accounts, this.ctx.categories, this.ctx.accountTypeSettings, this.ctx.navCtx, this.ctx.onDataChanged, this.ctx.closeParent).open();
     };
-    const principal = item.currency !== this.ctx.baseCurrency ? `${formatMoneyInt(item.principal, this.ctx.baseCurrency)} (${formatMoneyInt(item.principalNative, item.currency)})` : formatMoneyInt(item.principal, this.ctx.baseCurrency);
+    const principal = item.currency !== this.ctx.baseCurrency ? `${fmtBaseInt(item.principal)} (${formatMoneyInt(item.principalNative, item.currency)})` : fmtBaseInt(item.principal);
     row.createEl("span", { text: principal, cls: "accounting-yield-cell accounting-yield-cell-principal" });
     row.createEl("span", { text: item.expectedRate != null ? `${(item.expectedRate * 100).toFixed(2)}%` : "\u2014", cls: "accounting-yield-cell accounting-yield-cell-rate" });
     row.createEl("span", {
-      text: item.annualAmount == null ? "\u2014" : formatMoneyInt(item.annualAmount, this.ctx.baseCurrency),
+      text: item.annualAmount == null ? "\u2014" : fmtBaseInt(item.annualAmount),
       cls: `accounting-yield-cell accounting-yield-cell-amount accounting-yield-cell-amount-${item.direction}`
     });
   }
-  /** 名称行内等级徽章（风险 R1–R5 / 流动性 L1–L3）：明细行与未合并账户组行共用，避免两处各自实现漂移；
-   *  等级未设则不渲染。 */
+  /** 等级徽章（风险 R1–R5 / 流动性 L1–L3）：渲染进调用方给定的标签行容器（明细行与独立账户组行
+   *  各自的第二行 .accounting-yield-badges）；等级未设则不渲染。 */
   appendLevelBadges(host, riskLevel, liquidityLevel) {
     if (riskLevel) {
       host.createSpan({ text: riskLevel, cls: "accounting-yield-risk-level", attr: { title: t("report.expectedYield.riskLevel") } });
@@ -8639,9 +8804,31 @@ function decideSwipe(dx, dy, dt, opts) {
   const maxDuration = opts?.maxDuration ?? 700;
   const ratio = opts?.horizontalRatio ?? 1.7;
   if (dt > maxDuration) return null;
-  if (Math.abs(dx) < minDistance) return null;
-  if (Math.abs(dx) <= Math.abs(dy) * ratio) return null;
-  return dx < 0 ? "next" : "prev";
+  const adx = Math.abs(dx);
+  if (adx <= Math.abs(dy) * ratio) return null;
+  if (adx >= minDistance) return dx < 0 ? "next" : "prev";
+  const flickDistance = opts?.flickDistance;
+  const flickVelocity = opts?.flickVelocity;
+  if (flickDistance !== void 0 && flickVelocity !== void 0 && dt > 0) {
+    if (adx >= flickDistance && adx / dt >= flickVelocity) return dx < 0 ? "next" : "prev";
+  }
+  return null;
+}
+var VIEW_FLICK = { flickDistance: 30, flickVelocity: 0.4 };
+function playViewEnter(contentEl, dir) {
+  const cls = dir === "right" ? "accounting-view-enter-right" : "accounting-view-enter-left";
+  contentEl.classList.remove("accounting-view-enter-right", "accounting-view-enter-left");
+  void contentEl.offsetWidth;
+  contentEl.classList.add(cls);
+}
+function clickDir(to, from) {
+  return to < from ? "left" : "right";
+}
+function stepKey(keys, current, dir) {
+  const idx = keys.indexOf(current);
+  if (idx < 0) return null;
+  const nextKey = keys[idx + dir];
+  return nextKey !== void 0 && nextKey !== current ? nextKey : null;
 }
 function bindSwipeTabs(opts) {
   const { host, onNext, onPrev } = opts;
@@ -8654,7 +8841,7 @@ function bindSwipeTabs(opts) {
   let startT = 0;
   let armed = false;
   const inHorizontalScroll = (target) => {
-    let node = target instanceof HTMLElement ? target : null;
+    let node = target instanceof Element ? target : null;
     while (node && node !== host) {
       const st = getComputedStyle(node);
       const ox = st.overflowX;
@@ -8665,6 +8852,7 @@ function bindSwipeTabs(opts) {
     }
     return false;
   };
+  const inNoSwipeZone = (target) => target instanceof Element ? target.closest("[data-no-swipe]") !== null : false;
   const onStart = (e) => {
     if (e.touches.length !== 1) {
       armed = false;
@@ -8675,7 +8863,7 @@ function bindSwipeTabs(opts) {
     startX = touch.clientX;
     startY = touch.clientY;
     startT = Date.now();
-    armed = !inHorizontalScroll(e.target);
+    armed = !inHorizontalScroll(e.target) && !inNoSwipeZone(e.target);
   };
   const onEnd = (e) => {
     if (!armed) return;
@@ -8701,11 +8889,11 @@ function bindSwipeTabs(opts) {
   };
 }
 function mountViewTabs(opts) {
-  const { modalEl, contentEl, views, current: current2, onSwitch } = opts;
+  const { modalEl, contentEl, views, current, onSwitch } = opts;
   const keys = views.map((v) => v.key);
   const neighbor = (dir) => {
-    const i = keys.indexOf(current2());
-    return keys[(i + dir + keys.length) % keys.length] ?? current2();
+    const i = keys.indexOf(current());
+    return keys[(i + dir + keys.length) % keys.length] ?? current();
   };
   let tabsEl = modalEl.querySelector(":scope > .accounting-settings-tabs");
   if (!tabsEl) {
@@ -8714,10 +8902,15 @@ function mountViewTabs(opts) {
     for (const v of views) {
       const btn = tabsEl.createEl("button", { text: v.label, cls: "accounting-settings-tab" });
       btn.setAttribute("data-view", v.key);
-      btn.onclick = () => onSwitch(v.key);
+      btn.onclick = () => onSwitch(v.key, clickDir(keys.indexOf(v.key), keys.indexOf(current())));
     }
   }
-  const swipe = bindSwipeTabs({ host: contentEl, onNext: () => onSwitch(neighbor(1)), onPrev: () => onSwitch(neighbor(-1)) });
+  const swipe = bindSwipeTabs({
+    host: contentEl,
+    ...VIEW_FLICK,
+    onNext: () => onSwitch(neighbor(1), "right"),
+    onPrev: () => onSwitch(neighbor(-1), "left")
+  });
   return {
     setView(key) {
       tabsEl?.querySelectorAll(".accounting-settings-tab").forEach((btn) => {
@@ -8733,7 +8926,30 @@ function mountViewTabs(opts) {
 
 // src/balanceModal.ts
 var lastBalanceView = "balance";
-var BalanceModal = class extends import_obsidian13.Modal {
+function groupKeyOf2(details) {
+  const summary = details.querySelector("summary");
+  if (!summary) return void 0;
+  return (summary.querySelector(".accounting-group-head-title")?.textContent ?? summary.textContent)?.trim() || void 0;
+}
+function captureViewport(contentEl) {
+  const scroll = contentEl.querySelector(".accounting-view-scroll");
+  if (!scroll) return void 0;
+  const openKeys = /* @__PURE__ */ new Set();
+  for (const d of Array.from(scroll.querySelectorAll("details"))) {
+    if (!d.open) continue;
+    const key = groupKeyOf2(d);
+    if (key) openKeys.add(key);
+  }
+  return { scrollTop: scroll.scrollTop, openKeys };
+}
+function restoreViewport(scroll, prev) {
+  for (const d of Array.from(scroll.querySelectorAll("details"))) {
+    const key = groupKeyOf2(d);
+    if (key && prev.openKeys.has(key)) d.open = true;
+  }
+  scroll.scrollTop = prev.scrollTop;
+}
+var BalanceModal = class extends InstantCloseModal {
   constructor(app, adapter, navCtx, slide, onSwitchLedger, onOpened) {
     super(app);
     this.adapter = adapter;
@@ -8751,10 +8967,15 @@ var BalanceModal = class extends import_obsidian13.Modal {
   keyword = "";
   /** 账户类型筛选（'' = 全部类型；与桌面端同口径 a.type === typeFilter）。 */
   typeFilter = "";
-  /** 全部分组展开开关（false = 默认收纳）：点「全部展开/折叠」切换；筛选激活时渲染强制展开（见 renderGroups）。 */
-  allGroupsExpanded = false;
-  /** 规划视图分组展开开关（与概况页 allGroupsExpanded 独立记忆）。 */
-  planAllGroupsExpanded = false;
+  /** 全部分组展开开关：null = 未手动切换（跟随分组方式默认——'none' 不分组默认展开，其余默认收纳）；
+   *  手动点「全部展开/折叠」后记本次会话选择；筛选激活时渲染恒强制展开（见 renderGroups）。 */
+  allGroupsExpanded = null;
+  /** 规划视图分组展开开关（与概况页 allGroupsExpanded 独立记忆，null 语义同上）。 */
+  planAllGroupsExpanded = null;
+  /** 上一次规划汇总渲染的「已规划」值（本位币整数）：分组方式切换后对比提示用。 */
+  lastPlanSummaryTarget = void 0;
+  /** 分组方式切换挂起标记：renderPlanToolRow 置位，下一次 renderPlan 拿到新汇总后消费（含空列表路径）。 */
+  planModeSwitchPending = false;
   /** 二级视图：余额=资产/负债看板（默认）；plan=账户规划（目标余额）；yield=预估收益（时点口径）；
    *  初值取上次记住的视图 */
   view = lastBalanceView;
@@ -8815,26 +9036,30 @@ var BalanceModal = class extends import_obsidian13.Modal {
       });
       return;
     }
-    this.renderView();
+    this.renderView(true);
   }
-  /** 用缓存快照同步重绘（refresh 全量读盘后、以及切视图/轻扫时走此路径，不重读盘）。 */
-  renderView() {
+  /** 用缓存快照同步重绘（refresh 全量读盘后、以及切视图/轻扫时走此路径，不重读盘）。
+   *  preserveViewport：数据刷新路径（refresh）传 true，重绘前抓滚动位置与分组开合、绘后恢复；
+   *  切视图/纯视图重绘不传（默认 false），保持重建回顶。 */
+  renderView(preserveViewport = false) {
     const { contentEl } = this;
     const snap = this.snap;
     const rates = this.rates;
     if (!snap || !rates) return;
     const epoch = ++this.renderEpoch;
-    closeYieldSortMenu();
+    const prev = preserveViewport ? captureViewport(contentEl) : void 0;
     contentEl.empty();
     contentEl.addClass("accounting-balance-modal");
     this.renderNav();
+    const fixed = contentEl.createDiv({ cls: "accounting-view-fixed" });
+    const scroll = contentEl.createDiv({ cls: "accounting-view-scroll" });
     this.renderViewSwitch();
     if (this.view === "plan") {
-      void this.renderPlan(contentEl, snap, rates, epoch);
+      void this.renderPlan(fixed, scroll, snap, rates, epoch, prev);
       return;
     }
     if (this.view === "yield") {
-      renderExpectedYieldView(contentEl, {
+      renderExpectedYieldView(scroll, {
         app: this.app,
         adapter: this.adapter,
         transactions: snap.transactions,
@@ -8848,13 +9073,16 @@ var BalanceModal = class extends import_obsidian13.Modal {
         onDataChanged: () => void this.refresh(),
         rerender: () => this.renderView(),
         // 账户菜单「记一笔」跳到记账页时关闭本页（顶层页导航）
-        closeParent: () => this.close()
+        closeParent: () => this.close(),
+        // 两段式：预估收益头区（汇总卡+分布卡+排序行）固定，表格走滚动体
+        fixedContainer: fixed
       }, this.yieldState);
+      if (prev) restoreViewport(scroll, prev);
       return;
     }
     if (snap.accounts.length === 0 && snap.transactions.length === 0) {
-      this.renderGroupingRow(contentEl, snap, false);
-      contentEl.createEl("div", {
+      this.renderGroupingRow(scroll, snap, false);
+      scroll.createEl("div", {
         text: t("balance.emptyNoAccounts"),
         cls: "accounting-empty"
       });
@@ -8866,9 +9094,20 @@ var BalanceModal = class extends import_obsidian13.Modal {
     const totalRec = nw.receivables.reduce((s, r) => s + r.amount, 0);
     const totalPay = nw.payables.reduce((s, p) => s + p.amount, 0);
     const negative = nw.netWorth < 0;
-    const hero = contentEl.createDiv({ cls: `accounting-nw-hero${negative ? " accounting-nw-hero--neg" : ""}` });
-    hero.createEl("div", { text: this.baseCurrency !== "CNY" ? t("balance.netWorthWithCur", { cur: this.baseCurrency }) : t("balance.netWorth"), cls: "accounting-nw-hero-label" });
-    hero.createEl("div", { text: formatMoneyInt(nw.netWorth, this.baseCurrency), cls: "accounting-nw-hero-value" });
+    const hero = fixed.createDiv({ cls: `accounting-nw-hero${negative ? " accounting-nw-hero--neg" : ""}` });
+    const fixedAssets = round2(snap.accounts.reduce((sum2, a) => {
+      if (a.type !== "fixed-asset") return sum2;
+      if (accountKindOf(this.accountTypeSettings, a.type) !== "asset") return sum2;
+      return sum2 + (baseBalances.get(a.id) ?? 0);
+    }, 0));
+    const liquidNetWorth = round2(nw.netWorth - fixedAssets);
+    const heroTop = hero.createDiv({ cls: "accounting-nw-hero-top" });
+    const heroMain = heroTop.createDiv({ cls: "accounting-nw-hero-main" });
+    heroMain.createEl("div", { text: this.baseCurrency !== "CNY" ? t("balance.netWorthWithCur", { cur: this.baseCurrency }) : t("balance.netWorth"), cls: "accounting-nw-hero-label" });
+    heroMain.createEl("div", { text: formatMoneyInt(nw.netWorth, this.baseCurrency), cls: "accounting-nw-hero-value" });
+    const heroSide = heroTop.createDiv({ cls: "accounting-nw-hero-side" });
+    heroSide.createEl("div", { text: t("balance.fixedAssets", { amount: formatMoneyInt(fixedAssets, this.baseCurrency) }), cls: "accounting-nw-hero-side-line" });
+    heroSide.createEl("div", { text: t("balance.liquidNetWorth", { amount: formatMoneyInt(liquidNetWorth, this.baseCurrency) }), cls: "accounting-nw-hero-side-line" });
     const sub = hero.createDiv({ cls: "accounting-nw-hero-sub" });
     const assetCell = sub.createDiv({ cls: "accounting-nw-hero-cell" });
     assetCell.createEl("div", { text: t("balance.totalAssets"), cls: "accounting-nw-hero-cell-label" });
@@ -8876,25 +9115,26 @@ var BalanceModal = class extends import_obsidian13.Modal {
     const liabCell = sub.createDiv({ cls: "accounting-nw-hero-cell accounting-nw-hero-cell--last" });
     liabCell.createEl("div", { text: t("balance.totalLiabilities"), cls: "accounting-nw-hero-cell-label" });
     liabCell.createEl("div", { text: formatMoneyInt(nw.totalLiabilities, this.baseCurrency), cls: "accounting-nw-hero-cell-value accounting-nw-hero-liab" });
-    const sum = contentEl.createDiv({ cls: "accounting-summary" });
+    const sum = fixed.createDiv({ cls: "accounting-summary" });
     sum.createEl("span", { text: t("balance.creditPayable", { amount: formatMoney(nw.creditPayable, this.baseCurrency) }) });
     sum.createEl("span", { text: t("balance.receivablesPayables", { rec: formatMoney(totalRec, this.baseCurrency), pay: formatMoney(totalPay, this.baseCurrency) }) });
-    this.renderGroupingRow(contentEl, snap, true);
+    this.renderGroupingRow(fixed, snap, true);
     const ql = this.keyword.trim().toLowerCase();
     const matchKeyword = (a) => !ql || a.name.toLowerCase().includes(ql);
     const matchType = (a) => !this.typeFilter || a.type === this.typeFilter;
     const active = snap.accounts.filter((a) => a.active && matchKeyword(a) && matchType(a));
     const hidden = snap.accounts.filter((a) => !a.active && matchKeyword(a) && matchType(a));
     const filterActive = !!(this.keyword.trim() || this.typeFilter);
-    this.renderGroups(contentEl, active, balances, baseBalances, rates, snap, filterActive || this.allGroupsExpanded);
+    this.renderGroups(scroll, active, balances, baseBalances, rates, snap, this.effectiveExpanded(accountGroupingMode(), this.allGroupsExpanded, filterActive), true);
     if ((ql || this.typeFilter) && active.length === 0) {
-      contentEl.createEl("div", { text: t("balance.noMatch"), cls: "accounting-empty" });
+      scroll.createEl("div", { text: t("balance.noMatch"), cls: "accounting-empty" });
     }
     if (hidden.length > 0) {
-      const h = contentEl.createEl("details", { cls: "accounting-hidden" });
+      const h = scroll.createEl("details", { cls: "accounting-hidden" });
       h.createEl("summary", { text: t("balance.hiddenSummary"), cls: "accounting-collapsible-head" });
-      this.renderGroups(h, hidden, balances, baseBalances, rates, snap, filterActive || this.allGroupsExpanded);
+      this.renderGroups(h, hidden, balances, baseBalances, rates, snap, this.effectiveExpanded(accountGroupingMode(), this.allGroupsExpanded, filterActive), false);
     }
+    if (prev) restoreViewport(scroll, prev);
   }
   /** 统一底部导航条（由 CSS 固定到底部，内容区预留 safe-area）。 */
   renderNav() {
@@ -8912,18 +9152,19 @@ var BalanceModal = class extends import_obsidian13.Modal {
           { key: "yield", label: t("accountsPlan.tabs.yield") }
         ],
         current: () => this.view,
-        onSwitch: (key) => this.switchView(key)
+        onSwitch: (key, dir) => this.switchView(key, dir)
       });
     }
     this.viewTabs.setView(this.view);
   }
-  switchView(key) {
+  switchView(key, dir) {
     if (this.view === key) return;
     this.view = key;
     lastBalanceView = key;
     this.viewTabs?.setView(this.view);
     if (this.snap && this.rates) {
       this.renderView();
+      if (dir) playViewEnter(this.contentEl, dir);
       return;
     }
     void this.refresh();
@@ -8933,13 +9174,14 @@ var BalanceModal = class extends import_obsidian13.Modal {
    *  借 groupAccountsOf('type-group') 渲染（复用既有分组样式与翻译），再按 accountId 挂回报告行。
    *  工具行（搜索/类型筛选/分组方式/展开折叠/＋新建）与概况页共用 renderToolRow；搜索/筛选只过滤
    *  展示行（汇总保持全局口径），分组 details 默认收纳（与概况页一致）。 */
-  async renderPlan(parent, snap, rates, epoch) {
+  async renderPlan(fixed, scroll, snap, rates, epoch, prev) {
     const targets = await this.adapter.readAccountTargets();
     if (epoch !== this.renderEpoch) return;
     const planAccounts = snap.accounts.filter((a) => a.active && isPlanTargetable(a, this.accountTypeSettings));
     if (planAccounts.length === 0) {
-      this.renderPlanToolRow(parent, snap, false);
-      parent.createEl("div", { text: t("accountsPlan.noAccounts"), cls: "accounting-empty" });
+      this.planModeSwitchPending = false;
+      this.renderPlanToolRow(scroll, snap, false);
+      scroll.createEl("div", { text: t("accountsPlan.noAccounts"), cls: "accounting-empty" });
       return;
     }
     const report = computeAccountPlanReport({
@@ -8951,8 +9193,21 @@ var BalanceModal = class extends import_obsidian13.Modal {
       rates,
       base: this.baseCurrency
     });
-    this.renderPlanSummary(parent, report.summary);
-    this.renderPlanToolRow(parent, snap, true);
+    if (this.planModeSwitchPending) {
+      this.planModeSwitchPending = false;
+      if (this.lastPlanSummaryTarget !== void 0 && report.summary.target !== this.lastPlanSummaryTarget) {
+        new import_obsidian13.Notice(
+          t("accountsPlan.summaryModeChanged", {
+            old: this.fmtBaseInt(this.lastPlanSummaryTarget),
+            new: this.fmtBaseInt(report.summary.target)
+          }),
+          3e3
+        );
+      }
+    }
+    this.lastPlanSummaryTarget = report.summary.target;
+    this.renderPlanSummary(fixed, report.summary);
+    this.renderPlanToolRow(fixed, snap, true);
     const ql = this.keyword.trim().toLowerCase();
     const filterActive = !!(ql || this.typeFilter);
     const visibleIds = filterActive ? new Set(
@@ -8962,14 +9217,14 @@ var BalanceModal = class extends import_obsidian13.Modal {
     const rowByAccount = /* @__PURE__ */ new Map();
     for (const g of report.groups) for (const r of g.rows) rowByAccount.set(r.accountId, r);
     const parentIds = new Set(snap.accounts.flatMap((x) => x.parentAccountId ? [x.parentAccountId] : []));
-    const expandAll = this.planAllGroupsExpanded || filterActive;
+    const expandAll = this.effectiveExpanded(planGroupingMode(), this.planAllGroupsExpanded, filterActive);
     let shownGroups = 0;
     const absWholeTotal = report.groups.reduce((s, g) => s + Math.abs(g.wholeActual), 0);
     for (const dg of groupAccountsOf(planGroupingMode(), planAccounts, this.accountTypeSettings, this.baseCurrency)) {
       const rg = reportGroupByKey.get(dg.id);
       if (visibleIds && (!rg || !rg.rows.some((r) => visibleIds.has(r.accountId)))) continue;
       shownGroups++;
-      const details = parent.createEl("details", { cls: "accounting-group" });
+      const details = scroll.createEl("details", { cls: "accounting-group" });
       if (expandAll) details.open = true;
       const head = details.createEl("summary", { cls: "accounting-group-head accounting-plan-group-head" });
       head.createEl("span", { text: displayAccountGroupLabel(dg), cls: "accounting-group-head-title" });
@@ -9001,15 +9256,6 @@ var BalanceModal = class extends import_obsidian13.Modal {
             text: t(groupMode ? "accountsPlan.refAccounts" : "accountsPlan.memberSumNote", { n: rg.accountTargetedCount })
           });
         }
-        const host = details.open ? details : head;
-        const track = host.createDiv({ cls: "accounting-plan-progress" });
-        if (details.open) {
-          track.style.margin = "4px 14px 8px";
-        } else {
-          track.style.flexBasis = "100%";
-          track.style.margin = "6px 6px 0";
-        }
-        this.planProgressFill(track, rg.progress);
       }
       for (const a of dg.items) {
         if (visibleIds && !visibleIds.has(a.id)) continue;
@@ -9018,18 +9264,17 @@ var BalanceModal = class extends import_obsidian13.Modal {
       }
     }
     if (visibleIds && shownGroups === 0) {
-      parent.createEl("div", { text: t("balance.noMatch"), cls: "accounting-empty" });
+      scroll.createEl("div", { text: t("balance.noMatch"), cls: "accounting-empty" });
     }
+    if (prev && epoch === this.renderEpoch) restoreViewport(scroll, prev);
   }
   renderPlanSummary(parent, summary) {
     const sum = parent.createDiv({ cls: "accounting-plan-summary" });
     const titleRow = sum.createDiv({ cls: "accounting-plan-summary-title-row" });
     titleRow.createSpan({ text: t("accountsPlan.summaryTitle"), cls: "accounting-plan-summary-title" });
     const unplanned = summary.groupCount - summary.plannedGroups;
-    const helpText = unplanned > 0 ? `${t("accountsPlan.chipHint", { cur: this.baseCurrency })} ${t("accountsPlan.plannedOnly")} ${t("accountsPlan.unplannedGroups", { n: unplanned })}` : `${t("accountsPlan.chipHint", { cur: this.baseCurrency })} ${t("accountsPlan.plannedOnly")}`;
+    const helpText = unplanned > 0 ? `${t("accountsPlan.chipHint", { cur: this.baseCurrency })} ${t("accountsPlan.plannedOnly")} ${t("accountsPlan.unplannedGroups", { n: unplanned })} ${t("accountsPlan.summaryModeHint")}` : `${t("accountsPlan.chipHint", { cur: this.baseCurrency })} ${t("accountsPlan.plannedOnly")} ${t("accountsPlan.summaryModeHint")}`;
     appendHeaderHelp(titleRow, { detail: helpText });
-    const line = sum.createDiv({ cls: "accounting-plan-summary-line" });
-    line.setText(t("accountsPlan.plannedCount", { planned: summary.plannedGroups, total: summary.groupCount }));
     const nums = sum.createDiv({ cls: "accounting-plan-nums" });
     this.planNumCell(nums, t("accountsPlan.availableBalance"), this.fmtBaseInt(summary.availableBase));
     this.planNumCell(nums, t("accountsPlan.totalTarget"), this.fmtBaseInt(summary.target));
@@ -9038,9 +9283,6 @@ var BalanceModal = class extends import_obsidian13.Modal {
     const diffCell = this.planNumCell(nums, t("accountsPlan.totalDiff"), this.fmtBaseInt(summary.availableBase - summary.target));
     diffCell.addClass(diff.cls);
     if (summary.plannedGroups > 0) {
-      const meta = sum.createDiv({ cls: "accounting-plan-summary-line accounting-plan-progress-meta" });
-      meta.createSpan({ text: t("accountsPlan.totalProgress") });
-      meta.createSpan({ text: this.planPct(plannedRatio), cls: "accounting-plan-diff-near" });
       const track = sum.createDiv({ cls: "accounting-plan-progress" });
       this.planProgressFill(track, plannedRatio);
     }
@@ -9093,19 +9335,19 @@ var BalanceModal = class extends import_obsidian13.Modal {
     return `${Math.round(progress * 100)}%`;
   }
   /** 规划视图单账户行。组目标优先的组内（inGroupMode）只展示余额与参考目标；逐账户组的行支持设/改/进度。
-   *  行名图标（◆/◇/↳）与概况页同款；交互复用概况页：点名称→账户操作菜单，点金额→调整余额。 */
+   *  行名图标（◆/◇/◈）与概况页同款；交互复用概况页：点名称→账户操作菜单，点金额→调整余额。 */
   renderPlanRow(parent, a, row, inGroupMode, parentIds, snap, targets) {
     const div = parent.createDiv({ cls: "accounting-plan-row" });
     const top = div.createDiv({ cls: "accounting-plan-row-top" });
     const nameBox = top.createDiv({ cls: "accounting-plan-row-name" });
     if (a.parentAccountId) {
-      nameBox.createSpan({ text: "\u21B3 ", cls: "accounting-row-sub-icon accounting-row-sub-icon-flat" });
+      nameBox.createSpan({ text: "\u25C8 ", cls: "accounting-row-sub-icon accounting-row-sub-icon-flat" });
     } else if (parentIds.has(a.id)) {
       nameBox.createSpan({ text: "\u25C6 ", cls: "accounting-row-parent-icon" });
     } else {
       nameBox.createSpan({ text: "\u25C7 ", cls: "accounting-row-regular-icon" });
     }
-    nameBox.createSpan({ text: formatAccountDisplayName(a, this.baseCurrency) });
+    nameBox.createSpan({ text: formatAccountDisplayName(a, this.baseCurrency, { omitCurrency: true }) });
     nameBox.title = t("balance.accountOptionsHint");
     nameBox.onclick = () => this.openAccountActions(a, snap);
     if (row.currency !== this.baseCurrency) {
@@ -9222,7 +9464,6 @@ var BalanceModal = class extends import_obsidian13.Modal {
       void this.refresh();
     };
     const typeField = groupingRow.createDiv({ cls: "accounting-grouping-field" });
-    typeField.createSpan({ text: t("balance.typeLabel"), cls: "accounting-filter-label" });
     const typeSel = typeField.createEl("select", { cls: "accounting-grouping-select", attr: { "aria-label": t("balance.typeFilterLabel") } });
     const allTypeOpt = typeSel.createEl("option", { text: t("balance.allTypes") });
     allTypeOpt.value = "";
@@ -9236,7 +9477,6 @@ var BalanceModal = class extends import_obsidian13.Modal {
       void this.refresh();
     });
     const groupField = groupingRow.createDiv({ cls: "accounting-grouping-field" });
-    groupField.createSpan({ text: t("accountGrouping.modeLabelShort"), cls: "accounting-filter-label" });
     const groupSel = groupField.createEl("select", { cls: "accounting-grouping-select", attr: { "aria-label": t("accountGrouping.modeLabel") } });
     for (const [value, key] of [
       ["none", "accountGrouping.mode.none"],
@@ -9255,19 +9495,26 @@ var BalanceModal = class extends import_obsidian13.Modal {
     };
     const filterActive = !!(this.keyword.trim() || this.typeFilter);
     let expandBtn = null;
-    if (opts.withExpandToggle && !filterActive) {
+    if (opts.withExpandToggle) {
+      const expandedNow = opts.expanded();
       expandBtn = groupingRow.createEl("button", {
-        text: opts.expanded() ? t("balance.collapseAll") : t("balance.expandAll"),
-        cls: "accounting-collapse-toggle accounting-tool-right"
+        cls: "accounting-collapse-toggle accounting-collapse-toggle--icon accounting-tool-right",
+        attr: { "aria-label": expandedNow ? t("balance.collapseAll") : t("balance.expandAll") }
       });
-      expandBtn.onclick = () => {
-        opts.toggleExpanded();
-        void this.refresh();
-      };
+      expandBtn.title = expandedNow ? t("balance.collapseAll") : t("balance.expandAll");
+      (0, import_obsidian13.setIcon)(expandBtn, expandedNow ? "chevrons-down-up" : "chevrons-up-down");
+      if (filterActive) {
+        expandBtn.disabled = true;
+      } else {
+        expandBtn.onclick = () => {
+          opts.toggleExpanded();
+          void this.refresh();
+        };
+      }
     }
     const createBtn = groupingRow.createEl("button", {
       text: "\uFF0B",
-      cls: `accounting-ledger-create${expandBtn ? "" : " accounting-tool-right"}`,
+      cls: `accounting-ledger-create accounting-ledger-create--icon${expandBtn ? "" : " accounting-tool-right"}`,
       attr: { "aria-label": t("balance.createAccountBtn") }
     });
     createBtn.onclick = () => {
@@ -9281,31 +9528,46 @@ var BalanceModal = class extends import_obsidian13.Modal {
       ).open();
     };
   }
+  /** 生效展开态：筛选激活恒展开（匹配结果不藏收纳组）；否则手动切换过用手动值，未动过按分组方式
+   *  默认——'none' 不分组只有一个全量组，默认展开即见全部账户，其余分组方式默认收纳。 */
+  effectiveExpanded(mode, manual, filterActive) {
+    if (filterActive) return true;
+    return manual ?? mode === "none";
+  }
   /** 概况页工具行：分组方式/展开开关用概况页自己的状态。 */
   renderGroupingRow(parent, snap, withExpandToggle) {
+    const expanded = () => this.effectiveExpanded(accountGroupingMode(), this.allGroupsExpanded, false);
     this.renderToolRow(parent, snap, {
       withExpandToggle,
       groupingCurrent: accountGroupingMode,
       groupingSet: setAccountGroupingMode,
-      expanded: () => this.allGroupsExpanded,
+      expanded,
       toggleExpanded: () => {
-        this.allGroupsExpanded = !this.allGroupsExpanded;
+        this.allGroupsExpanded = !expanded();
       }
     });
   }
   /** 规划页工具行：结构同概况页；分组方式/展开开关用规划页自己的状态。 */
   renderPlanToolRow(parent, snap, withExpandToggle) {
+    const expanded = () => this.effectiveExpanded(planGroupingMode(), this.planAllGroupsExpanded, false);
     this.renderToolRow(parent, snap, {
       withExpandToggle,
       groupingCurrent: planGroupingMode,
-      groupingSet: setPlanGroupingMode,
-      expanded: () => this.planAllGroupsExpanded,
+      groupingSet: async (m) => {
+        this.planModeSwitchPending = true;
+        await setPlanGroupingMode(m);
+      },
+      expanded,
       toggleExpanded: () => {
-        this.planAllGroupsExpanded = !this.planAllGroupsExpanded;
+        this.planAllGroupsExpanded = !expanded();
       }
     });
   }
-  renderGroups(parent, accounts, balances, baseBalances, rates, snap, expandAll) {
+  /** 渲染一组账户。mainList：主列表传 true（本区只渲染 active 成员行）；隐藏折叠区传 false
+   *  （只渲染隐藏成员行）。合行（家族聚合）不受分区影响——从全量 snap 重建家族结构：
+   *  任一成员 active 时整块（合行 + 本区成员行）渲染在主列表；全家族隐藏时整块渲染进隐藏区；
+   *  混合家族的隐藏成员以普通行落在隐藏区。 */
+  renderGroups(parent, accounts, balances, baseBalances, rates, snap, expandAll, mainList) {
     const mode = accountGroupingMode();
     const kindBadgeMode = mode === "type-group" || mode === "type";
     const groups = groupAccountsOf(mode, accounts, this.accountTypeSettings, this.baseCurrency);
@@ -9327,15 +9589,45 @@ var BalanceModal = class extends import_obsidian13.Modal {
       const totalEl = head.createEl("span", { text: formatMoney(groupTotal, this.baseCurrency) });
       if (absTotal > 0) totalEl.createSpan({ text: ` (${(groupTotal / absTotal * 100).toFixed(1)}%)`, cls: "accounting-muted" });
       if (mode === "none") {
-        for (const n of nestAccounts(g.items)) {
-          const parent2 = n.account;
-          if (n.children.length > 0) {
-            const merged = mergedAccountBalance(parent2, n.children, balances, rates, this.baseCurrency);
-            this.renderAccountRow(group, parent2, balances, snap, parentIds, { amount: merged, currency: parent2.currency, mergedTag: true, ownAmount: balances.get(parent2.id) ?? 0 });
-            for (const c of n.children) this.renderAccountRow(group, c, balances, snap, parentIds);
-          } else {
-            this.renderAccountRow(group, parent2, balances, snap, parentIds);
+        const snapById = new Map(snap.accounts.map((a) => [a.id, a]));
+        const famChildren = /* @__PURE__ */ new Map();
+        for (const a of snap.accounts) {
+          const pid = a.parentAccountId;
+          if (pid && snapById.has(pid)) {
+            const arr = famChildren.get(pid);
+            if (arr) arr.push(a);
+            else famChildren.set(pid, [a]);
           }
+        }
+        const renderedFam = /* @__PURE__ */ new Set();
+        for (const a of g.items) {
+          const pid = a.parentAccountId;
+          const inFamily = pid && snapById.has(pid) || famChildren.has(a.id);
+          if (inFamily) {
+            const rootId = pid && snapById.has(pid) ? pid : a.id;
+            if (renderedFam.has(rootId)) continue;
+            renderedFam.add(rootId);
+            const parent2 = snapById.get(rootId);
+            const kids = famChildren.get(rootId) ?? [];
+            const anyActive = [parent2, ...kids].some((m) => m.active);
+            if (mainList === anyActive) {
+              const merged = mergedAccountBalance(parent2, kids, balances, rates, this.baseCurrency);
+              this.renderMergedRow(group, parent2, merged, snap);
+              if (mainList === parent2.active) {
+                this.renderAccountRow(group, parent2, balances, snap, parentIds, { mergedChild: true });
+              }
+              for (const c of kids) {
+                if (mainList === c.active) this.renderAccountRow(group, c, balances, snap, parentIds);
+              }
+            } else if (!mainList) {
+              if (!parent2.active) this.renderAccountRow(group, parent2, balances, snap, parentIds, { noIndent: true });
+              for (const c of kids) {
+                if (!c.active) this.renderAccountRow(group, c, balances, snap, parentIds, { noIndent: true });
+              }
+            }
+            continue;
+          }
+          this.renderAccountRow(group, a, balances, snap, parentIds, { noIndent: true });
         }
         continue;
       }
@@ -9358,19 +9650,52 @@ var BalanceModal = class extends import_obsidian13.Modal {
       () => this.close()
     ).open();
   }
-  /** 单个账户行。parentIds 由 renderGroups 组级构建传入（◆ 标记用）。 */
+  /** 家族合计行（「X（合）」）：纯总额展示头，非真实账户——图标用 ❖（一簇菱形 = 家族聚合，
+   *  与父账户实体 ◆ 区分；复用 .accounting-row-parent-icon 同色 token）。点名称 → 父账户操作菜单
+   *  （属性/流水等仍从父账户走）；点金额 → 合计口径调余额（AdjustBalanceModal merged 模式：目标按
+   *  合计算，差额一笔 income/expense 记到父账户，备注带「合计」标记）。 */
+  renderMergedRow(parent, a, merged, snap) {
+    const row = parent.createDiv({ cls: "accounting-row" });
+    const name = row.createEl("span", { cls: "accounting-row-name" });
+    const label = name.createEl("span", { cls: "accounting-row-name-label" });
+    label.createEl("span", { text: "\u2756 ", cls: "accounting-row-merged-icon" });
+    label.createEl("span", { text: a.name });
+    label.createEl("span", { text: t("common.mergedTag"), cls: "accounting-merged-name-tag" });
+    name.title = t("balance.accountOptionsHint");
+    name.onclick = () => this.openAccountActions(a, snap);
+    const amountEl = row.createEl("span", { cls: "accounting-row-amount" });
+    amountEl.createSpan({ text: formatMoney(merged, a.currency) });
+    amountEl.title = t("balance.adjustHint");
+    amountEl.onclick = () => {
+      new AdjustBalanceModal(
+        this.app,
+        this.adapter,
+        a,
+        merged,
+        snap.accounts,
+        snap.categories,
+        () => this.refresh(),
+        { displayName: t("balance.mergedDisplayName", { name: a.name }), merged: true }
+      ).open();
+    };
+  }
+  /** 单个账户行。parentIds 由 renderGroups 组级构建传入（◆ 标记用）。
+   *  mergedChild：家族合行下的父账户自身行——◆ 提色 + 与子账户同款 16px 缩进（层级统一挂在
+   *  合行之下，与预估收益页「◆ 父 → ◈ 子」的父级语义一致）。 */
   renderAccountRow(parent, a, balances, snap, parentIds, opts) {
     const row = parent.createDiv({ cls: "accounting-row" });
     const name = row.createEl("span", { cls: "accounting-row-name" });
     const label = name.createEl("span", { cls: "accounting-row-name-label" });
-    if (a.parentAccountId) {
-      label.createEl("span", { text: "\u21B3 ", cls: opts?.noIndent ? "accounting-row-sub-icon accounting-row-sub-icon-flat" : "accounting-row-sub-icon" });
+    if (opts?.mergedChild) {
+      label.createEl("span", { text: "\u25C6 ", cls: "accounting-row-sub-icon accounting-row-parent-icon" });
+    } else if (a.parentAccountId) {
+      label.createEl("span", { text: "\u25C8 ", cls: opts?.noIndent ? "accounting-row-sub-icon accounting-row-sub-icon-flat" : "accounting-row-sub-icon" });
     } else if (parentIds.has(a.id)) {
       label.createEl("span", { text: "\u25C6 ", cls: "accounting-row-parent-icon" });
     } else {
       label.createEl("span", { text: "\u25C7 ", cls: "accounting-row-regular-icon" });
     }
-    label.createEl("span", { text: formatAccountDisplayName(a, this.baseCurrency) });
+    label.createEl("span", { text: formatAccountDisplayName(a, this.baseCurrency, { omitCurrency: true }) });
     const parentName = a.parentAccountId ? snap.accounts.find((x) => x.id === a.parentAccountId)?.name : void 0;
     if (parentName) label.createSpan({ text: ` \u2192 ${parentName}`, cls: "accounting-muted" });
     if (a.tag) label.createSpan({ text: ` #${a.tag}`, cls: "accounting-muted" });
@@ -9379,11 +9704,7 @@ var BalanceModal = class extends import_obsidian13.Modal {
     name.onclick = () => this.openAccountActions(a, snap);
     const balance = balances.get(a.id) ?? 0;
     const amountEl = row.createEl("span", { cls: "accounting-row-amount" });
-    if (opts?.mergedTag) amountEl.createSpan({ text: t("balance.mergedTag"), cls: "accounting-row-amount-tag" });
-    amountEl.createSpan({ text: formatMoney(opts?.amount ?? balance, opts?.currency ?? a.currency ?? "CNY") });
-    if (opts?.ownAmount !== void 0) {
-      amountEl.createSpan({ text: t("balance.ownAmountNote", { amt: formatMoney(opts.ownAmount, opts?.currency ?? this.baseCurrency) }), cls: "accounting-row-amount-own" });
-    }
+    amountEl.createSpan({ text: formatMoney(balance, a.currency ?? "CNY") });
     amountEl.title = t("balance.adjustHint");
     amountEl.onclick = () => {
       new AdjustBalanceModal(
@@ -9408,48 +9729,145 @@ var BalanceModal = class extends import_obsidian13.Modal {
   onClose() {
     this.viewTabs?.dispose();
     this.viewTabs = void 0;
-    closeYieldSortMenu();
     this.contentEl.empty();
   }
 };
 
 // src/entryModal.ts
-var import_obsidian14 = require("obsidian");
+var import_obsidian15 = require("obsidian");
+
+// src/categoryIcons.ts
+var CATEGORY_ICONS = {
+  // 支出 seed（zh / en）
+  \u9910\u996E: "\u{1F35C}",
+  Dining: "\u{1F35C}",
+  \u8D2D\u7269: "\u{1F6D2}",
+  Shopping: "\u{1F6D2}",
+  \u4EA4\u901A: "\u{1F695}",
+  Transport: "\u{1F695}",
+  \u5C45\u5BB6: "\u{1F3E0}",
+  Home: "\u{1F3E0}",
+  \u5A31\u4E50: "\u{1F3AE}",
+  Entertainment: "\u{1F3AE}",
+  \u533B\u6559: "\u{1F48A}",
+  "Health & Edu": "\u{1F48A}",
+  \u4EBA\u60C5: "\u{1F381}",
+  Gifts: "\u{1F381}",
+  \u96F6\u7528: "\u{1FA99}",
+  Misc: "\u{1FA99}",
+  \u5176\u4ED6: "\u{1F4E6}",
+  Other: "\u{1F4E6}",
+  // 余额调整（系统分类）
+  \u4F59\u989D\u8C03\u6574: "\u2696\uFE0F",
+  "Balance Adjustment": "\u2696\uFE0F",
+  // 常见自定义分类名（命中即用，未命中回退）
+  \u6295\u8D44\u4E8F\u635F: "\u{1F4C9}",
+  "Investment Loss": "\u{1F4C9}",
+  \u5229\u606F\u652F\u51FA: "\u{1F3E6}",
+  \u606F\u8D39: "\u{1F4B8}",
+  \u624B\u7EED\u8D39: "\u{1F9FE}",
+  \u4FDD\u9669: "\u{1F6E1}\uFE0F",
+  Insurance: "\u{1F6E1}\uFE0F",
+  \u6253\u8F66: "\u{1F695}",
+  \u4F4F\u5BBF\u623F\u79DF: "\u{1F3E0}",
+  Rent: "\u{1F3E0}",
+  \u5B69\u5B50: "\u{1F9D2}",
+  Kids: "\u{1F9D2}",
+  \u7ECF\u8425: "\u{1F4BC}",
+  Business: "\u{1F4BC}",
+  \u7A0E\u6536: "\u{1F9FE}",
+  \u7A0E\u52A1: "\u{1F9FE}",
+  Tax: "\u{1F9FE}",
+  \u533B\u7597: "\u{1F3E5}",
+  Medical: "\u{1F3E5}"
+};
+var INCOME_ICONS = {
+  // 收入 seed
+  \u5DE5\u8D44\u85AA\u6C34: "\u{1F4B0}",
+  Salary: "\u{1F4B0}",
+  \u6295\u8D44\u6536\u76CA: "\u{1F4C8}",
+  Investment: "\u{1F4C8}",
+  \u9000\u6B3E\u8FD4\u6B3E: "\u{1F4B8}",
+  Refund: "\u{1F4B8}",
+  // 常见收入分类（zh / en）
+  \u5956\u91D1: "\u{1F3C5}",
+  \u5956\u91D1\u8865\u8D34: "\u{1F3C5}",
+  Bonus: "\u{1F3C5}",
+  \u5229\u606F: "\u{1F3E6}",
+  Interest: "\u{1F3E6}",
+  \u516C\u79EF\u91D1: "\u{1F3DB}\uFE0F",
+  "Housing Fund": "\u{1F3DB}\uFE0F",
+  "Provident Fund": "\u{1F3DB}\uFE0F",
+  \u623F\u5C4B\u51FA\u79DF: "\u{1F3D8}\uFE0F",
+  "Rent Income": "\u{1F3D8}\uFE0F",
+  \u54A8\u8BE2\u670D\u52A1: "\u{1F4BC}",
+  Consulting: "\u{1F4BC}",
+  \u7248\u7A0E: "\u{1F4DA}",
+  Royalty: "\u{1F4DA}",
+  Royalties: "\u{1F4DA}",
+  \u5356\u4E8C\u624B: "\u{1F3F7}\uFE0F",
+  "Second-hand Sale": "\u{1F3F7}\uFE0F",
+  \u57F9\u8BAD\u8BB2\u8BFE: "\u{1F393}",
+  Training: "\u{1F393}",
+  \u5A31\u4E50: "\u{1F3A4}",
+  \u62A5\u9500\u6B3E: "\u{1F9FE}",
+  Reimbursement: "\u{1F9FE}",
+  \u533B\u4FDD\u62A5\u9500: "\u{1F3E5}",
+  "Medical Reimbursement": "\u{1F3E5}",
+  \u8D54\u4ED8\u6B3E: "\u{1F6E1}\uFE0F",
+  Compensation: "\u{1F6E1}\uFE0F",
+  \u793C\u91D1: "\u{1F9E7}",
+  \u793C\u91D1\u8D60\u4E88: "\u{1F9E7}",
+  "Gift Money": "\u{1F9E7}",
+  \u8D60\u4E0E: "\u{1F381}",
+  Gift: "\u{1F381}",
+  \u798F\u5229\u8865\u8D34: "\u{1F3AB}",
+  Benefits: "\u{1F3AB}",
+  Allowance: "\u{1F3AB}",
+  \u5E94\u6536\u6B3E: "\u{1F4E5}",
+  Receivable: "\u{1F4E5}",
+  \u62BC\u91D1\u9000\u8FD8: "\u{1FA99}",
+  "Deposit Refund": "\u{1FA99}",
+  \u57AB\u4ED8\u6B3E: "\u{1F4B3}",
+  "Advance Payment": "\u{1F4B3}"
+};
+function categoryIconOf(name, flow) {
+  if (flow === "income") {
+    const incomeHit = INCOME_ICONS[name];
+    if (incomeHit) return incomeHit;
+  }
+  const hit = CATEGORY_ICONS[name];
+  if (hit) return hit;
+  return flow === "income" ? "\u{1F4B5}" : "\u{1F3F7}\uFE0F";
+}
 
 // src/calculatorKeypad.ts
 var CLS_BY_LABEL = {
   "\u232B": "accounting-calc-key--util",
   C: "accounting-calc-key--util",
+  "%": "accounting-calc-key--util",
+  "+/-": "accounting-calc-key--util",
   "\xF7": "accounting-calc-key--op",
   "\xD7": "accounting-calc-key--op",
   "\u2212": "accounting-calc-key--op",
   "+": "accounting-calc-key--op",
-  "+/-": "accounting-calc-key--util",
-  "=": "accounting-calc-key--util"
+  "=": "accounting-calc-key--eq"
 };
 var KEYS = CALC_KEYS.map((k) => ({ ...k, cls: CLS_BY_LABEL[k.label] }));
 function mountCalculatorKeypad(host, h) {
   host.empty();
   host.addClass("accounting-calc-host");
-  const preview = host.createDiv({ cls: "accounting-calc-preview" });
   const body = host.createDiv({ cls: "accounting-calc-body" });
   const grid = body.createDiv({ cls: "accounting-calc-grid" });
   const actionsHost = body.createDiv({ cls: "accounting-calc-actions" });
-  function renderPreview() {
-    preview.setText(formatCalcPreview(h.getValue()));
-  }
   function press(k) {
     const v = h.getValue();
     const r = applyCalcKey(v, k.act, k.ch);
     if (r.error) {
-      preview.empty();
-      preview.createEl("span", { text: t(CALC_ERROR_KEYS[r.reason ?? "invalid"]), cls: "accounting-calc-preview-error" });
-      h.onError?.();
+      h.onError?.(r.reason ?? "invalid");
       return;
     }
-    if (r.next !== v) {
-      h.onChange(r.next);
-    }
+    if (r.next !== v) h.onChange(r.next);
   }
   for (const k of KEYS) {
     const btn = grid.createEl("button", { cls: `accounting-calc-key ${k.cls ?? ""}`.trim() });
@@ -9457,8 +9875,7 @@ function mountCalculatorKeypad(host, h) {
     btn.setText(k.label);
     btn.addEventListener("click", () => press(k));
   }
-  renderPreview();
-  return { refresh: renderPreview, actionsHost };
+  return { actionsHost };
 }
 
 // src/settlement.ts
@@ -9484,13 +9901,8 @@ async function saveSettlement(adapter, accounts, categories, input) {
   await adapter.appendEvents(events);
 }
 
-// src/entryModal.ts
-var TYPES = [
-  { key: "expense", i18nKey: "tx.type.expense" },
-  { key: "income", i18nKey: "tx.type.income" },
-  { key: "transfer", i18nKey: "tx.type.transfer" },
-  { key: "loan", i18nKey: "tx.type.loan" }
-];
+// src/recurringEditModal.ts
+var import_obsidian14 = require("obsidian");
 var WEEKDAYS = [
   { i18nKey: "entry.weekday.sun" },
   { i18nKey: "entry.weekday.mon" },
@@ -9499,6 +9911,153 @@ var WEEKDAYS = [
   { i18nKey: "entry.weekday.thu" },
   { i18nKey: "entry.weekday.fri" },
   { i18nKey: "entry.weekday.sat" }
+];
+function recurringRuleSummary(s, fmtDate) {
+  let rule;
+  if (s.period === "monthly") {
+    rule = t("entry.repeatSummary.monthly", { day: String(s.dayOfMonth) });
+  } else if (s.period === "weekly") {
+    rule = t("entry.repeatSummary.weekly", { day: t(WEEKDAYS[s.dayOfWeek]?.i18nKey ?? "entry.weekday.mon") });
+  } else {
+    rule = t("entry.repeatSummary.yearly", { month: String(s.monthOfYear), day: String(s.dayOfYear) });
+  }
+  const parts = [rule, t("entry.repeatSince", { date: fmtDate(s.startDate) })];
+  if (s.endDate) parts.push(t("entry.repeatUntil", { date: fmtDate(s.endDate) }));
+  return parts.join(" \xB7 ");
+}
+var RecurringEditModal = class extends InstantCloseModal {
+  constructor(app, schedule, onOff, onCloseCb) {
+    super(app);
+    this.schedule = schedule;
+    this.onOff = onOff;
+    this.onCloseCb = onCloseCb;
+    this.draft = { ...schedule };
+  }
+  /** 草稿：浅拷贝共享 schedule（字段全为原始值，无嵌套引用）。 */
+  draft;
+  /** 本次是否点过「确认」：onClose 据此区分确认/取消（含 Escape/点遮罩）路径。 */
+  confirmed = false;
+  onOpen() {
+    const { contentEl } = this;
+    this.modalEl.addClass("accounting-sub-modal");
+    if (!import_obsidian14.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    contentEl.addClass("accounting-entry-modal");
+    contentEl.addClass("accounting-entry-recurring-modal");
+    contentEl.createEl("h2", { text: t("entry.recurringCardTitle") });
+    const wrap = contentEl.createDiv({ cls: "accounting-entry-recurring-card" });
+    const nameRow = wrap.createDiv({ cls: "accounting-entry-row" });
+    nameRow.createEl("label", { text: t("entry.ruleName"), cls: "accounting-entry-label" });
+    const nameInput = nameRow.createEl("input", { cls: "accounting-entry-input" });
+    nameInput.type = "text";
+    nameInput.value = this.draft.name;
+    nameInput.placeholder = t("entry.ruleNamePlaceholder");
+    nameInput.addEventListener("input", () => {
+      this.draft.name = nameInput.value;
+    });
+    const startRow = wrap.createDiv({ cls: "accounting-entry-row" });
+    startRow.createEl("label", { text: t("entry.startDate"), cls: "accounting-entry-label" });
+    startRow.appendChild(createDateField({
+      kind: "date",
+      value: this.draft.startDate,
+      cls: "accounting-entry-input",
+      onChange: (iso) => {
+        this.draft.startDate = iso || todayDateInput();
+      }
+    }));
+    const periodRow = wrap.createDiv({ cls: "accounting-entry-row" });
+    periodRow.createEl("label", { text: t("entry.period"), cls: "accounting-entry-label" });
+    const periodCtrl = periodRow.createDiv({ cls: "accounting-entry-control-group" });
+    for (const p of [
+      { key: "monthly", label: t("entry.periodValue.monthly") },
+      { key: "weekly", label: t("entry.periodValue.weekly") },
+      { key: "yearly", label: t("entry.periodValue.yearly") }
+    ]) {
+      const b = periodCtrl.createEl("button", {
+        text: p.label,
+        cls: `accounting-entry-mini-btn${this.draft.period === p.key ? " accounting-entry-toggle-active" : ""}`
+      });
+      b.onclick = () => {
+        this.draft.period = p.key;
+        this.refreshBody(wrap);
+      };
+    }
+    this.renderDateRows(wrap);
+    const footer = contentEl.createDiv({ cls: "accounting-modal-actions" });
+    if (this.onOff) {
+      const del = footer.createEl("button", { text: t("entry.recurringDelete"), cls: "accounting-btn accounting-btn-secondary" });
+      del.onclick = () => {
+        this.close();
+        this.onOff?.();
+      };
+    }
+    const cancel = footer.createEl("button", { text: t("common.cancel"), cls: "accounting-btn accounting-btn-secondary" });
+    cancel.onclick = () => this.close();
+    const done = footer.createEl("button", { text: t("entry.recurringDone"), cls: "accounting-btn accounting-btn-primary" });
+    done.onclick = () => {
+      this.confirmed = true;
+      Object.assign(this.schedule, this.draft);
+      this.close();
+    };
+  }
+  /** 周期切换后重绘日期行（月/周/年三种形态）；仅摘除日期行避免整卡重建打断名称输入焦点。 */
+  refreshBody(wrap) {
+    wrap.querySelectorAll(".accounting-entry-recurring-date-rows").forEach((el) => el.remove());
+    this.renderDateRows(wrap);
+  }
+  renderDateRows(wrap) {
+    const zone = wrap.createDiv({ cls: "accounting-entry-recurring-date-rows" });
+    const dateRow = zone.createDiv({ cls: "accounting-entry-row" });
+    dateRow.createEl("label", { text: t("entry.dateLabel"), cls: "accounting-entry-label" });
+    const dateCtrl = dateRow.createDiv({ cls: "accounting-entry-control-group" });
+    const dayOptions = Array.from({ length: 31 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }));
+    const selInput = (items, cur, on) => {
+      const el = dateCtrl.createEl("select", { cls: "accounting-entry-input" });
+      for (const it of items) {
+        const o = el.createEl("option", { value: it.value, text: it.label });
+        if (it.value === cur) o.selected = true;
+      }
+      el.addEventListener("change", () => on(el.value));
+      return el;
+    };
+    if (this.draft.period === "monthly") {
+      selInput(dayOptions, String(this.draft.dayOfMonth), (v) => this.draft.dayOfMonth = Number(v));
+    } else if (this.draft.period === "weekly") {
+      selInput(
+        WEEKDAYS.map((wd, i) => ({ value: String(i), label: t(wd.i18nKey) })),
+        String(this.draft.dayOfWeek),
+        (v) => this.draft.dayOfWeek = Number(v)
+      );
+    } else {
+      selInput(
+        Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: t("entry.monthSuffix", { n: i + 1 }) })),
+        String(this.draft.monthOfYear),
+        (v) => this.draft.monthOfYear = Number(v)
+      );
+      selInput(dayOptions, String(this.draft.dayOfYear), (v) => this.draft.dayOfYear = Number(v));
+    }
+    const endRow = zone.createDiv({ cls: "accounting-entry-row" });
+    endRow.createEl("label", { text: t("entry.endDateLabel"), cls: "accounting-entry-label" });
+    endRow.appendChild(createDateField({
+      kind: "date",
+      value: this.draft.endDate,
+      cls: "accounting-entry-input",
+      onChange: (iso) => {
+        this.draft.endDate = iso;
+      }
+    }));
+  }
+  onClose() {
+    this.onCloseCb?.(this.confirmed);
+    this.contentEl.empty();
+  }
+};
+
+// src/entryModal.ts
+var TYPES = [
+  { key: "expense", i18nKey: "tx.type.expense" },
+  { key: "income", i18nKey: "tx.type.income" },
+  { key: "transfer", i18nKey: "tx.type.transfer" },
+  { key: "loan", i18nKey: "tx.type.loan" }
 ];
 var LAST_TRANSFER_KEY = "accounting.lastTransferPair";
 function readLastTransferPair() {
@@ -9526,12 +10085,12 @@ function flashAmountError(el) {
     }
   }, 160);
 }
-function fitNoteTextareaHeight(ta) {
-  const cap = Math.round(window.innerHeight * 0.15);
-  ta.style.height = "auto";
-  ta.style.height = `${Math.min(ta.scrollHeight, cap)}px`;
+function amountBoxDisplay(expr) {
+  const preview = formatCalcPreview(expr);
+  if (!preview) return "";
+  return preview.includes(" = ") ? preview : amountDisplayString(expr) || preview;
 }
-var EntryModal = class extends import_obsidian14.Modal {
+var EntryModal = class extends InstantCloseModal {
   constructor(app, adapter, accounts, categories, onSubmitted, initialTx, isCopy = true, navCtx, slide, onSwitchLedger, recurring, onRecurringSaved, onOpened, presetAccountId) {
     super(app);
     this.adapter = adapter;
@@ -9564,8 +10123,7 @@ var EntryModal = class extends import_obsidian14.Modal {
       personCurrency: "CNY"
     };
     this.recurringMode = this.recurring ? this.recurring.editing ? "edit" : "create" : "none";
-    this.repeatLocked = this.recurringMode !== "none";
-    this.repeatOn = this.repeatLocked;
+    this.repeatOn = this.recurringMode !== "none";
     if (this.recurring?.editing) {
       const rule = this.recurring.editing;
       this.state = this.ruleToEntryState(rule);
@@ -9580,6 +10138,8 @@ var EntryModal = class extends import_obsidian14.Modal {
   fieldContainer;
   typeRow;
   addingPerson = false;
+  /** 借贷「新建对方」内联输入中的名字（rerender 重建输入框时回填，保存记账时才落库成账户）。 */
+  newPersonName = "";
   isCopy;
   originalTxId;
   accountTypeSettings = defaultAccountTypeSettings();
@@ -9601,12 +10161,9 @@ var EntryModal = class extends import_obsidian14.Modal {
   submitBtnEl = null;
   /** dock 内「再记」键（仅纯新建模式显示，renderFields 尾部同步显隐）。 */
   againBtnEl = null;
-  /** 计算器句柄：外部改写金额（清除/再记/备注提取）后刷新预览行。 */
+  /** 计算器句柄：动作列宿主（保存/粘贴/再记并入键区右侧）。 */
   calcKeypad;
-  /** onOpen 推断完成后的状态快照：「清除」恢复到这个默认态（编辑/复制模式=载入值）。 */
-  initialState;
   recurringMode = "none";
-  repeatLocked = false;
   repeatOn = false;
   schedule;
   /** 本位币（默认 CNY）与汇率表（当前汇率），onOpen 时从账本读取，供外币录入预填与折算口径 */
@@ -9684,7 +10241,6 @@ var EntryModal = class extends import_obsidian14.Modal {
     this.baseCurrency = await this.adapter.readBaseCurrency();
     this.rates = await this.adapter.readRates();
     this.maybeInferDefaults();
-    this.initialState = { ...this.state };
     this.typeRow = contentEl.createDiv({ cls: "accounting-entry-type" });
     this.renderTypeButtons();
     this.fieldContainer = contentEl.createDiv({ cls: "accounting-entry-fields" });
@@ -9694,18 +10250,26 @@ var EntryModal = class extends import_obsidian14.Modal {
     const keypadHost = dock.createDiv({ cls: "accounting-calc-host" });
     this.calcKeypad = mountCalculatorKeypad(keypadHost, {
       getValue: () => this.state.amount,
-      onChange: (next) => this.syncAmount(next),
-      onError: () => {
-        if (this.amountInputEl) flashAmountError(this.amountInputEl);
+      onChange: (next) => {
+        if (document.activeElement === this.amountInputEl) this.amountInputEl?.blur();
+        this.syncAmount(next);
+      },
+      onError: (reason) => {
+        const el = this.amountInputEl;
+        if (!el) return;
+        el.placeholder = t(CALC_ERROR_KEYS[reason]);
+        el.value = "";
+        flashAmountError(el);
       }
     });
     const actions = this.calcKeypad.actionsHost;
-    const clearBtn = actions.createEl("button", { text: t("common.clear"), cls: "accounting-btn accounting-btn-secondary accounting-entry-aux" });
-    clearBtn.onclick = () => this.clearForm();
-    this.againBtnEl = actions.createEl("button", { text: t("entry.again"), cls: "accounting-btn accounting-btn-secondary accounting-entry-aux" });
-    this.againBtnEl.onclick = () => void this.submit(true);
+    const pasteBtn = actions.createEl("button", { text: t("entry.paste"), cls: "accounting-btn accounting-btn-secondary accounting-entry-aux" });
+    pasteBtn.onclick = () => void this.pasteAmountFromClipboard();
     this.submitBtnEl = actions.createEl("button", { text: t("common.save"), cls: "accounting-entry-submit" });
     this.submitBtnEl.onclick = () => void this.submit(false);
+    this.againBtnEl = actions.createEl("button", { text: t("entry.again"), cls: "accounting-btn accounting-btn-secondary accounting-entry-aux" });
+    this.againBtnEl.onclick = () => void this.submit(true);
+    if (this.recurringMode !== "none") this.openRecurringEdit();
     this.keyboardAvoidance = bindKeyboardAvoidance({
       rootEl: this.fieldContainer,
       modalEl: this.modalEl,
@@ -9713,9 +10277,44 @@ var EntryModal = class extends import_obsidian14.Modal {
     });
     this.swipeTabs = bindSwipeTabs({
       host: this.contentEl,
+      ...VIEW_FLICK,
       onNext: () => this.stepType(1),
       onPrev: () => this.stepType(-1)
     });
+  }
+  /** 时间行「重复」开关点击（以及周期账 create/edit 模式进入时自动调用）：统一进入周期账规则
+   *  编辑弹窗（草稿制：确认才写回、取消丢弃）。未开启时先置开启再弹；已开启时直接弹——**不**
+   *  直接切回不重复。锁定模式（create/edit）不渲染「删除」——规则删除只在设置页列表做。
+   *  关窗回调重渲染主表单；若本次是从关闭态进入且最终**未确认**（取消/Escape），则连开启态
+   *  一起收回——取消的结果 = 回到进入前的「不重复」。
+   *  「应用」= **保存当前已填内容并留在本页**（2026-12-22 定稿）：确认回调走 submitRecurring(true)
+   *  落盘整条规则（模板字段按当前表单值），但不重开设置页、不关窗——用户可继续编辑金额/账户等，
+   *  改完再按主表单「保存」收尾（完整提交 + 回设置页）。校验不过走其既有兜底：报错定位字段、
+   *  规则名空自动重弹本编辑窗。 */
+  openRecurringEdit() {
+    const wasOff = !this.repeatOn;
+    if (wasOff) {
+      this.repeatOn = true;
+      this.rerender();
+    }
+    const locked = this.recurringMode !== "none";
+    new RecurringEditModal(
+      this.app,
+      this.schedule,
+      locked ? void 0 : () => {
+        this.repeatOn = false;
+        this.rerender();
+      },
+      (confirmed) => {
+        if (!confirmed && wasOff) this.repeatOn = false;
+        if (locked && confirmed) {
+          this.rerender();
+          void this.submitRecurring(true);
+          return;
+        }
+        this.rerender();
+      }
+    ).open();
   }
   renderTypeButtons() {
     this.typeRow.empty();
@@ -9725,16 +10324,23 @@ var EntryModal = class extends import_obsidian14.Modal {
         text: t(tp.i18nKey),
         cls: `accounting-settings-tab accounting-entry-tab-${tp.key}${active ? " accounting-settings-tab-active" : ""}`
       });
-      btn.onclick = () => this.switchType(tp.key);
+      btn.onclick = () => {
+        const from = TYPES.findIndex((o) => o.key === this.state.type);
+        this.switchType(tp.key, clickDir(TYPES.indexOf(tp), from));
+      };
     }
   }
-  /** 切交易类型：改 state.type → 未 touched 时按新类型重推账户/分类默认值 → 重渲染（tab 点按与轻扫共用）。 */
-  switchType(key) {
+  /** 切交易类型：改 state.type → 未 touched 时按新类型重推账户/分类默认值 → 重渲染（tab 点按与轻扫共用）。
+   *  dir：字段区滑入方向（'right'=从右入；轻扫按手势方向、点 tab 按目标位置推），仅用于滑入动画。
+   *  动画元素用 fieldContainer 而非 contentEl：类型 tab 行（typeRow）留原地当锚，只有下方字段滑入；
+   *  fieldContainer 上无其他动画，键盘避让 transform 作用在 modalEl，动画类保留无副作用。 */
+  switchType(key, dir) {
     if (this.state.type === key) return;
     this.state.type = key;
     this.maybeInferDefaults();
     this.renderTypeButtons();
     this.rerender();
+    if (dir) playViewEnter(this.fieldContainer, dir);
   }
   /**
    * 账户/分类默认值推断（仅纯新建）：编辑/复制（originalTxId 必赋值）与周期账聚焦模式跳过。
@@ -9795,40 +10401,66 @@ var EntryModal = class extends import_obsidian14.Modal {
   rerender() {
     this.fieldContainer.empty();
     this.renderFields();
+    this.maybeOverdraftToast();
   }
-  /** 外部改写金额（键盘 onChange / 备注提取 / 清空-再记）的统一联动：写回 state 与 input 框，
-   *  刷新结清预览 / 备注金额提示 / 透支软警告 / 计算器预览行（键盘自身路径重复刷新无副作用）。 */
+  /** 外部改写金额（键盘 onChange / 备注提取 / 清空-再记 / 键入）的统一联动：写回 state 与 input 框，
+   *  刷新结清预览 / 备注金额提示 / 透支软警告（键盘自身路径重复刷新无副作用）。
+   *  金额框正聚焦（键入中/点入待改）时回写原文，防止求值串顶掉编辑中的表达式；其余回写
+   *  「表达式 = 结果」显示串（原计算器预览行已并入金额框）；顺带清掉「=」失败时留在框内的 ⚠ 占位。 */
   syncAmount(next) {
     this.state.amount = next;
-    if (this.amountInputEl) this.amountInputEl.value = amountDisplayString(next);
+    if (this.amountInputEl) {
+      this.amountInputEl.placeholder = "0.00";
+      this.amountInputEl.value = document.activeElement === this.amountInputEl ? next : amountBoxDisplay(next);
+    }
     this.updateSettlePreview();
     this.updateFromNoteHint();
-    this.updateOverdraftHints();
-    this.calcKeypad?.refresh();
+    this.maybeOverdraftToast();
   }
-  /** 「清除」：恢复 onOpen 时（推断后）的默认态快照；编辑/复制/周期账模式 = 回到载入值。
-   *  touched 一并复位（默认值推断可重新生效）；重复开关 / schedule 不动。 */
-  clearForm() {
-    this.state = { ...this.initialState };
-    this.accountTouched = false;
-    this.categoryTouched = false;
-    this.fromTouched = false;
-    this.toTouched = false;
-    this.errorEl.empty();
-    this.renderTypeButtons();
-    this.rerender();
-    this.calcKeypad?.refresh();
+  /** 金额框系统粘贴清洗（两端）：剥离空白/千分位逗号/货币符号（core sanitizeAmountPaste）后在
+   *  光标处插入——execCommand insertText 自然走 input 事件联动，不支持时手工拼接兜底。
+   *  清洗后为空拦下不放（纯符号/空白不污染金额框）；残余无效字符不拦，交提交边界求值报错。 */
+  onAmountPaste(ev, input) {
+    const text = ev.clipboardData?.getData("text/plain");
+    if (!text) return;
+    const expr = sanitizeAmountPaste(text);
+    ev.preventDefault();
+    if (!expr) return;
+    if (document.execCommand("insertText", false, expr)) return;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const next = input.value.slice(0, start) + expr + input.value.slice(end);
+    input.value = next;
+    const caret = start + expr.length;
+    input.setSelectionRange(caret, caret);
+    this.syncAmount(next);
+  }
+  /** 「粘贴」：读剪贴板 → 剥离空白/千分位逗号/货币符号（core sanitizeAmountPaste）→ 可求值且为正
+   *  才应用（经 syncAmount，与键入/计算器同联动）。桌面 readText 直读；WKWebView 需用户手势
+   *  （即本次点击）且首次可能弹系统「允许粘贴」确认；拒绝/读取失败/内容无效各给对应 Notice，
+   *  失败时不动现有金额。 */
+  async pasteAmountFromClipboard() {
+    let raw = "";
+    try {
+      raw = await navigator.clipboard.readText();
+    } catch {
+      new import_obsidian15.Notice(t("entry.pasteFailed"));
+      return;
+    }
+    const expr = sanitizeAmountPaste(raw);
+    const r = evaluateAmount(expr);
+    if (!expr || !r.ok || r.value <= 0) {
+      new import_obsidian15.Notice(t("entry.pasteInvalid"));
+      return;
+    }
+    this.syncAmount(expr);
   }
   /** 移动端轻扫按方向（+1 下一个 / -1 上一个）切交易类型 tab：在 TYPES 顺序内夹界、不循环。
    *  与点按 tab 同路径——switchType 内改 state.type 后 renderTypeButtons + rerender。 */
   stepType(dir) {
-    const idx = TYPES.findIndex((tp) => tp.key === this.state.type);
-    if (idx < 0) return;
-    const next = idx + dir;
-    if (next < 0 || next >= TYPES.length) return;
-    const nextKey = TYPES[next]?.key;
-    if (!nextKey || nextKey === this.state.type) return;
-    this.switchType(nextKey);
+    const nextKey = stepKey(TYPES.map((tp) => tp.key), this.state.type, dir);
+    if (!nextKey) return;
+    this.switchType(nextKey, dir === 1 ? "right" : "left");
   }
   /** expense/income/loan 金额币种=所选账户币种 */
   accCurrency() {
@@ -9862,17 +10494,27 @@ var EntryModal = class extends import_obsidian14.Modal {
     const cur = this.state.type === "transfer" ? this.fromCurrency() : this.accCurrency();
     if (cur === this.baseCurrency) return;
     const row = wrap.createDiv({ cls: "accounting-entry-row" });
-    row.createEl("label", { text: t("entry.rateLabel", { from: cur, to: this.baseCurrency }), cls: "accounting-entry-label" });
-    const input = row.createEl("input", { cls: "accounting-entry-input" });
+    row.createEl("label", { text: t("entry.rateLabel"), cls: "accounting-entry-label" });
+    const field = row.createDiv({ cls: "accounting-entry-input accounting-inline-field" });
+    const input = field.createEl("input", { cls: "accounting-inline-text" });
     input.type = "text";
     input.inputMode = "decimal";
     input.value = this.state.rate;
     input.placeholder = t("entry.ratePlaceholder", { from: cur, to: this.baseCurrency });
-    input.addEventListener("input", () => this.state.rate = input.value);
-    row.createEl("div", { text: t("entry.rateHint"), cls: "accounting-entry-hint" });
+    const hint = field.createEl("div", { cls: "accounting-entry-hint accounting-entry-hint-infield" });
+    const updateHint = () => {
+      const v = amountValueOr(this.state.rate);
+      if (v > 0) hint.setText(t("entry.impliedRateHint", { from: cur, rate: round2(v), to: this.baseCurrency }));
+      else hint.setText(t("entry.rateHint", { from: cur, to: this.baseCurrency }));
+    };
+    input.addEventListener("input", () => {
+      this.state.rate = input.value;
+      updateHint();
+    });
+    updateHint();
   }
   /** 转账「⇅ 交换」按钮：夹在转出/转入两行之间。行高 0 不占布局，按钮绝对定位浮在两行
-   *  既有 12px 间隙上（中心对准间隙中点），水平对齐左侧 64px 标题文字列，纯符号无底色。
+   *  既有 12px 间隙上（中心对准间隙中点），水平对齐左侧标题文字列（同 .accounting-entry-label 宽度），纯符号无底色。
    *  交换即用户明确指定：touched 置位，后续切类型/推断不再覆盖。
    *  跨币种时 amount 记的是转出侧币种，需与 toAmount 对调——否则同一数值会被按新账户币种重新解释。 */
   renderSwapRow(wrap) {
@@ -9904,17 +10546,23 @@ var EntryModal = class extends import_obsidian14.Modal {
     const tc = this.toCurrency();
     if (fc === tc) return;
     const row = wrap.createDiv({ cls: "accounting-entry-row" });
-    row.createEl("label", { text: t("entry.toAmountLabel", { cur: tc }), cls: "accounting-entry-label" });
-    const input = row.createEl("input", { cls: "accounting-entry-input" });
+    row.createEl("label", { text: t("entry.toAmountLabel"), cls: "accounting-entry-label" });
+    const field = row.createDiv({ cls: "accounting-entry-input accounting-inline-field" });
+    const input = field.createEl("input", { cls: "accounting-inline-text", attr: { "data-field": "toAmount" } });
     input.type = "text";
     input.inputMode = "decimal";
     input.value = this.state.toAmount;
     input.placeholder = t("entry.toAmountPlaceholder", { cur: tc });
-    const hint = row.createEl("div", { cls: "accounting-entry-hint" });
+    const hint = field.createEl("div", { cls: "accounting-entry-hint accounting-entry-hint-infield" });
     const updateHint = () => {
       const amt = amountValueOr(this.state.amount);
       const toAmt = amountValueOr(this.state.toAmount);
-      hint.setText(amt > 0 && toAmt > 0 ? t("entry.impliedRateHint", { from: fc, rate: round2(toAmt / amt), to: tc }) : t("entry.crossTransferHint", { cur: tc }));
+      if (amt > 0 && toAmt > 0) {
+        hint.setText(t("entry.impliedRateHint", { from: fc, rate: round2(toAmt / amt), to: tc }));
+        hint.show();
+      } else {
+        hint.hide();
+      }
     };
     input.addEventListener("input", () => {
       this.state.toAmount = input.value;
@@ -9928,25 +10576,37 @@ var EntryModal = class extends import_obsidian14.Modal {
     const includeHidden = !this.isCopy;
     this.settlePreviewEl = null;
     this.fromNoteHintEl = null;
-    const od = this.overdraftWarnings();
-    const odFor = (id) => od.find((w) => w.accountId === id)?.wouldBe;
-    const amountRow = wrap.createDiv({ cls: "accounting-entry-row" });
+    const showCatGrid = s.type === "expense" || s.type === "income";
+    const top = wrap.createDiv({ cls: `accounting-entry-fields-top${showCatGrid ? "" : " accounting-entry-fields-top-fill"}` });
+    const mid = showCatGrid ? wrap.createDiv({ cls: "accounting-entry-fields-scroll" }) : null;
+    const bot = wrap.createDiv({ cls: "accounting-entry-fields-bottom" });
+    const amountRow = top.createDiv({ cls: "accounting-entry-row" });
     const amountCur = this.amountCurrency();
-    amountRow.createEl("label", { text: amountCur !== this.baseCurrency ? t("entry.amountWithCur", { cur: amountCur }) : t("entry.amount"), cls: "accounting-entry-label" });
+    const amountForeign = amountCur !== this.baseCurrency;
+    amountRow.createEl("label", { text: t("entry.amount"), cls: "accounting-entry-label" });
     const amountStack = amountRow.createDiv({ cls: "accounting-amount-stack" });
-    const amountInput = amountStack.createEl("input", { cls: "accounting-entry-input accounting-amount-display" });
+    if (amountForeign) amountStack.createDiv({ cls: "accounting-amount-cur", text: amountCur });
+    const amountInput = amountStack.createEl("input", { cls: `accounting-entry-input accounting-amount-display${amountForeign ? " accounting-amount-has-cur" : ""}` });
     amountInput.type = "text";
-    amountInput.readOnly = true;
-    amountInput.inputMode = "decimal";
-    amountInput.value = amountDisplayString(s.amount);
+    amountInput.inputMode = import_obsidian15.Platform.isMobile ? "none" : "decimal";
+    amountInput.value = amountBoxDisplay(s.amount);
     amountInput.placeholder = "0.00";
     this.amountInputEl = amountInput;
+    amountInput.addEventListener("focus", () => {
+      amountInput.value = s.amount;
+    });
+    amountInput.addEventListener("blur", () => {
+      amountInput.placeholder = "0.00";
+      amountInput.value = amountBoxDisplay(s.amount);
+    });
+    amountInput.addEventListener("input", () => this.syncAmount(amountInput.value));
+    amountInput.addEventListener("paste", (ev) => this.onAmountPaste(ev, amountInput));
     this.fromNoteHintEl = amountStack.createDiv({ cls: "accounting-entry-from-note", text: t("entry.fromNote") });
     this.fromNoteHintEl.hide();
     this.updateFromNoteHint();
     if (s.type === "expense" || s.type === "income") {
       const flowType = s.type;
-      this.accountSelectRow(wrap, t("entry.field.account"), s.account, includeHidden, (v) => {
+      this.accountSelectRow(top, t("entry.field.account"), s.account, includeHidden, (v) => {
         this.accountTouched = true;
         s.account = v;
         if (!this.categoryTouched) {
@@ -9955,21 +10615,18 @@ var EntryModal = class extends import_obsidian14.Modal {
         }
         this.applyRatePrefill();
         this.rerender();
-      }, void 0, odFor(s.account));
+      }, void 0, "account");
       if (!this.accountTouched && s.account && s.account === this.noteAccountMatch()) {
-        wrap.createDiv({ cls: "accounting-entry-from-note", text: t("entry.fromNote") });
+        top.createDiv({ cls: "accounting-entry-from-note", text: t("entry.fromNote") });
       }
-      const cats = this.categories.filter((c) => c.flow === s.type && c.active !== false).sort((a, b) => a.name.localeCompare(b.name, "zh"));
-      this.selectRow(wrap, t("entry.field.category"), s.category, [
-        { value: "", label: t("account.selectPlaceholder") },
-        ...cats.map((c) => ({ value: c.name, label: c.name }))
-      ], (v) => {
+      const cats = rankCategoriesByUsage(this.transactions, this.categories, s.type);
+      if (mid) this.categoryGridRow(mid, cats, s.category, (v) => {
         this.categoryTouched = true;
         s.category = v;
-      });
-      this.renderRateRow(wrap);
+      }, "category");
+      this.renderRateRow(top);
     } else if (s.type === "transfer") {
-      this.accountSelectRow(wrap, t("entry.field.fromAccount"), s.fromAccount, includeHidden, (v) => {
+      this.accountSelectRow(top, t("entry.field.fromAccount"), s.fromAccount, includeHidden, (v) => {
         this.fromTouched = true;
         s.fromAccount = v;
         if (!this.toTouched) {
@@ -9977,14 +10634,14 @@ var EntryModal = class extends import_obsidian14.Modal {
           if (counter && counter !== v) s.toAccount = counter;
         }
         this.rerender();
-      }, void 0, odFor(s.fromAccount));
-      this.renderSwapRow(wrap);
-      this.accountSelectRow(wrap, t("entry.field.toAccount"), s.toAccount, includeHidden, (v) => {
+      }, void 0, "fromAccount");
+      this.renderSwapRow(top);
+      this.accountSelectRow(top, t("entry.field.toAccount"), s.toAccount, includeHidden, (v) => {
         this.toTouched = true;
         s.toAccount = v;
         this.rerender();
-      }, void 0, odFor(s.toAccount));
-      this.renderToAmountRow(wrap);
+      }, void 0, "toAccount");
+      this.renderToAmountRow(top);
     } else {
       const dirOptions = this.repeatOn ? [
         { value: "lend", label: t("entry.direction.lend") },
@@ -9995,39 +10652,38 @@ var EntryModal = class extends import_obsidian14.Modal {
         { value: "collect", label: t("entry.direction.collect") },
         { value: "repay", label: t("entry.direction.repay") }
       ];
-      this.selectRow(wrap, t("entry.field.direction"), s.direction, dirOptions, (v) => {
+      this.selectRow(top, t("entry.field.direction"), s.direction, dirOptions, (v) => {
         s.direction = v;
         this.rerender();
       });
-      this.accountSelectRow(wrap, t("entry.field.selfAccount"), s.account, includeHidden, (v) => {
+      this.accountSelectRow(top, t("entry.field.selfAccount"), s.account, includeHidden, (v) => {
         this.accountTouched = true;
         s.account = v;
         this.applyRatePrefill();
         this.rerender();
-      }, void 0, odFor(s.account));
+      }, void 0, "account");
       if (!this.accountTouched && s.account && s.account === this.noteAccountMatch()) {
-        wrap.createDiv({ cls: "accounting-entry-from-note", text: t("entry.fromNote") });
+        top.createDiv({ cls: "accounting-entry-from-note", text: t("entry.fromNote") });
       }
-      this.renderPersonField(wrap);
-      this.renderRateRow(wrap);
+      this.renderPersonField(top);
+      this.renderRateRow(top);
       const mismatch = this.loanCurrencyMismatch();
       if (mismatch) {
-        const hint = wrap.createDiv({ cls: "accounting-entry-row" });
+        const hint = top.createDiv({ cls: "accounting-entry-row" });
         hint.createEl("div", { text: t("entry.loanCurrencyMismatch", { ac: mismatch.ac, pc: mismatch.pc }), cls: "accounting-error" });
       }
-      if (s.direction === "collect" || s.direction === "repay") {
-        this.renderSettleRow(wrap);
+      if ((s.direction === "collect" || s.direction === "repay") && s.person) {
+        this.renderSettleRow(top);
       }
     }
-    const noteRow = wrap.createDiv({ cls: "accounting-entry-row" });
+    const noteRow = bot.createDiv({ cls: "accounting-entry-row" });
     noteRow.createEl("label", { text: t("entry.field.note"), cls: "accounting-entry-label" });
     const noteTextarea = noteRow.createEl("textarea", { cls: "accounting-entry-input accounting-entry-textarea" });
     noteTextarea.value = s.note;
     noteTextarea.placeholder = t("entry.notePlaceholder");
-    noteTextarea.rows = 2;
+    noteTextarea.rows = 1;
     noteTextarea.addEventListener("input", (ev) => {
       s.note = noteTextarea.value;
-      fitNoteTextareaHeight(noteTextarea);
       if (s.amount.trim() === "") {
         const ex = extractAmountFromNote(s.note);
         if (ex) this.syncAmount(ex);
@@ -10053,110 +10709,48 @@ var EntryModal = class extends import_obsidian14.Modal {
       }
       this.updateFromNoteHint();
     });
-    setTimeout(() => fitNoteTextareaHeight(noteTextarea), 0);
     {
-      const timeRow = wrap.createDiv({ cls: "accounting-entry-row" });
-      timeRow.createEl("label", { text: this.repeatOn ? t("entry.startDate") : t("entry.time"), cls: "accounting-entry-label" });
-      const timeField = createDateField({
-        kind: this.repeatOn ? "date" : "datetime-local",
-        value: this.repeatOn ? this.schedule.startDate : s.ts,
-        cls: "accounting-entry-input",
-        onChange: (iso) => {
-          if (this.repeatOn) this.schedule.startDate = iso || todayDateInput();
-          else s.ts = iso;
-        }
-      });
-      timeRow.appendChild(timeField);
-      const toggle = timeRow.createEl("button", {
+      const timeRow = bot.createDiv({ cls: "accounting-entry-row" });
+      timeRow.createEl("label", { text: t("entry.time"), cls: "accounting-entry-label" });
+      const timeBox = timeRow.createDiv({ cls: "accounting-entry-input accounting-inline-field" });
+      if (this.repeatOn) {
+        const summaryBox = timeBox.createDiv({ cls: "accounting-inline-main accounting-entry-repeat-summary" });
+        summaryBox.setText(recurringRuleSummary(this.schedule, (iso) => formatDateDisplay(iso, getLocale())));
+        summaryBox.onclick = () => this.openRecurringEdit();
+      } else {
+        const timeField = createDateField({
+          kind: "datetime-local",
+          value: s.ts,
+          cls: "accounting-inline-main",
+          onChange: (iso) => {
+            s.ts = iso;
+          }
+        });
+        timeBox.appendChild(timeField);
+      }
+      const toggle = timeBox.createEl("button", {
         text: this.repeatOn ? t("entry.repeating") : t("entry.notRepeating"),
-        cls: `accounting-entry-mini-btn${this.repeatOn ? " accounting-entry-toggle-active" : ""}`
+        cls: `accounting-inline-btn${this.repeatOn ? " accounting-entry-toggle-active" : ""}`
       });
-      toggle.disabled = this.repeatLocked;
-      toggle.onclick = () => {
-        this.repeatOn = !this.repeatOn;
-        this.rerender();
-      };
+      toggle.onclick = () => this.openRecurringEdit();
     }
-    this.renderRecurringSection(wrap);
     if (this.submitBtnEl) this.submitBtnEl.disabled = !!this.loanCurrencyMismatch();
     if (this.againBtnEl) {
-      const pureNew = !this.originalTxId && this.recurringMode === "none" && !this.drillDown && !this.repeatOn;
-      if (pureNew) this.againBtnEl.show();
-      else this.againBtnEl.hide();
+      const baseNew = !this.originalTxId && this.recurringMode === "none" && !this.drillDown;
+      if (!baseNew) {
+        this.againBtnEl.hide();
+        this.againBtnEl.disabled = false;
+      } else {
+        this.againBtnEl.show();
+        this.againBtnEl.disabled = this.repeatOn;
+      }
     }
   }
-  renderRecurringSection(wrap) {
-    if (!this.repeatOn) return;
-    const nameRow = wrap.createDiv({ cls: "accounting-entry-row" });
-    nameRow.createEl("label", { text: t("entry.ruleName"), cls: "accounting-entry-label" });
-    const nameInput = nameRow.createEl("input", { cls: "accounting-entry-input" });
-    nameInput.type = "text";
-    nameInput.value = this.schedule.name;
-    nameInput.placeholder = t("entry.ruleNamePlaceholder");
-    nameInput.addEventListener("input", () => {
-      this.schedule.name = nameInput.value;
-    });
-    const periodRow = wrap.createDiv({ cls: "accounting-entry-row" });
-    periodRow.createEl("label", { text: t("entry.period"), cls: "accounting-entry-label" });
-    const periodCtrl = periodRow.createDiv({ cls: "accounting-entry-control-group" });
-    for (const p of [
-      { key: "monthly", label: t("entry.periodValue.monthly") },
-      { key: "weekly", label: t("entry.periodValue.weekly") },
-      { key: "yearly", label: t("entry.periodValue.yearly") }
-    ]) {
-      const b = periodCtrl.createEl("button", {
-        text: p.label,
-        cls: `accounting-entry-mini-btn${this.schedule.period === p.key ? " accounting-entry-toggle-active" : ""}`
-      });
-      b.onclick = () => {
-        this.schedule.period = p.key;
-        this.rerender();
-      };
-    }
-    const dateRow = wrap.createDiv({ cls: "accounting-entry-row" });
-    dateRow.createEl("label", { text: t("entry.dateLabel"), cls: "accounting-entry-label" });
-    const dateCtrl = dateRow.createDiv({ cls: "accounting-entry-control-group" });
-    const dayOptions = Array.from({ length: 31 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }));
-    const selInput = (items, cur, on) => {
-      const el = dateCtrl.createEl("select", { cls: "accounting-entry-input" });
-      for (const it of items) {
-        const o = el.createEl("option", { value: it.value, text: it.label });
-        if (it.value === cur) o.selected = true;
-      }
-      el.addEventListener("change", () => on(el.value));
-      return el;
-    };
-    if (this.schedule.period === "monthly") {
-      selInput(dayOptions, String(this.schedule.dayOfMonth), (v) => this.schedule.dayOfMonth = Number(v));
-    } else if (this.schedule.period === "weekly") {
-      selInput(
-        WEEKDAYS.map((wd, i) => ({ value: String(i), label: t(wd.i18nKey) })),
-        String(this.schedule.dayOfWeek),
-        (v) => this.schedule.dayOfWeek = Number(v)
-      );
-    } else {
-      selInput(
-        Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: t("entry.monthSuffix", { n: i + 1 }) })),
-        String(this.schedule.monthOfYear),
-        (v) => this.schedule.monthOfYear = Number(v)
-      );
-      selInput(dayOptions, String(this.schedule.dayOfYear), (v) => this.schedule.dayOfYear = Number(v));
-    }
-    const endRow = wrap.createDiv({ cls: "accounting-entry-row" });
-    endRow.createEl("label", { text: t("entry.endDateLabel"), cls: "accounting-entry-label" });
-    endRow.appendChild(createDateField({
-      kind: "date",
-      value: this.schedule.endDate,
-      cls: "accounting-entry-input",
-      onChange: (iso) => {
-        this.schedule.endDate = iso;
-      }
-    }));
-  }
-  accountSelectRow(parent, label, value, includeHidden, onChange, typeFilter, overdraftWouldBe) {
+  accountSelectRow(parent, label, value, includeHidden, onChange, typeFilter, fieldKey) {
     const row = parent.createDiv({ cls: "accounting-entry-row" });
     row.createEl("label", { text: label, cls: "accounting-entry-label" });
-    const sel = row.createEl("select", { cls: "accounting-entry-input" });
+    const field = row.createDiv({ cls: "accounting-entry-input accounting-inline-field" });
+    const sel = field.createEl("select", { cls: "accounting-entry-input accounting-inline-main", attr: fieldKey ? { "data-field": fieldKey } : void 0 });
     const placeholder = sel.createEl("option", { text: t("account.selectPlaceholder") });
     placeholder.value = "";
     if (!value) placeholder.selected = true;
@@ -10166,18 +10760,35 @@ var EntryModal = class extends import_obsidian14.Modal {
       const acc = this.accounts.find((a) => a.id === value);
       if (acc) {
         const bal = this.balancesMap().get(value) ?? 0;
-        const selOpt = Array.from(sel.options).find((o) => o.value === value);
-        if (selOpt) selOpt.text = `${selOpt.text}\uFF08${formatMoney(bal, acc.currency)}\uFF09`;
-        const odEl = row.createEl("span", { cls: "accounting-entry-overdraft", attr: { "data-overdraft-account": value } });
-        this.applyOverdraftToEl(odEl, value, overdraftWouldBe);
+        field.createDiv({ cls: "accounting-entry-account-bal", text: formatAmountPlain(bal) });
       }
     }
     return row;
   }
-  selectRow(parent, label, value, options, onChange) {
+  /** 分类宫格：4 列圆底 emoji + 名称（图标映射见 categoryIcons.ts），装在独立区块内
+   *  （淡底圆角卡片，见 .accounting-entry-cat-grid）。点格即选中并标 touched；
+   *  点选中格可取消选择（回到未选态，提交校验照旧拦截）。fieldKey 供提交失败定位（revealField）。 */
+  categoryGridRow(parent, cats, value, onChange, fieldKey) {
+    const row = parent.createDiv({ cls: "accounting-entry-row accounting-entry-cat-row" });
+    row.createEl("label", { text: t("entry.field.category"), cls: "accounting-entry-label" });
+    const grid = row.createDiv({ cls: "accounting-entry-cat-grid", attr: fieldKey ? { "data-field": fieldKey } : void 0 });
+    for (const c of cats) {
+      const cell = grid.createDiv({ cls: "accounting-entry-cat-cell" + (c.name === value ? " is-selected" : "") });
+      cell.createDiv({ cls: "accounting-entry-cat-icon", text: categoryIconOf(c.name, c.flow) });
+      cell.createDiv({ cls: "accounting-entry-cat-name", text: c.name });
+      cell.onclick = () => {
+        const wasSelected = cell.hasClass("is-selected");
+        grid.querySelectorAll(".accounting-entry-cat-cell.is-selected").forEach((el) => el.removeClass("is-selected"));
+        if (!wasSelected) cell.addClass("is-selected");
+        this.categoryTouched = true;
+        onChange(wasSelected ? "" : c.name);
+      };
+    }
+  }
+  selectRow(parent, label, value, options, onChange, fieldKey) {
     const row = parent.createDiv({ cls: "accounting-entry-row" });
     row.createEl("label", { text: label, cls: "accounting-entry-label" });
-    const sel = row.createEl("select", { cls: "accounting-entry-input" });
+    const sel = row.createEl("select", { cls: "accounting-entry-input", attr: fieldKey ? { "data-field": fieldKey } : void 0 });
     for (const opt of options) {
       const o = sel.createEl("option", { text: opt.label });
       o.value = opt.value;
@@ -10190,69 +10801,57 @@ var EntryModal = class extends import_obsidian14.Modal {
     const includeHidden = !this.isCopy;
     const row = wrap.createDiv({ cls: "accounting-entry-row" });
     row.createEl("label", { text: t("txDetail.counterparty"), cls: "accounting-entry-label" });
-    const ctrl = row.createDiv({ cls: "accounting-entry-control-group" });
-    const sel = ctrl.createEl("select", { cls: "accounting-entry-input" });
-    const placeholder = sel.createEl("option", { text: t("account.selectPlaceholder") });
-    placeholder.value = "";
-    if (!this.state.person) placeholder.selected = true;
-    fillAccountOptions(sel, this.accounts, this.state.person, includeHidden, this.accountTypeSettings, "person", this.baseCurrency);
-    sel.addEventListener("change", () => {
-      this.state.person = sel.value;
-      this.rerender();
-    });
-    const toggle = ctrl.createEl("button", {
-      text: this.addingPerson ? t("common.cancel") : "\uFF0B",
-      cls: "accounting-entry-mini-btn"
-    });
-    toggle.onclick = () => {
-      this.addingPerson = !this.addingPerson;
-      if (this.addingPerson) this.state.personCurrency = this.accCurrency();
-      this.rerender();
-    };
+    const ctrl = row.createDiv({ cls: "accounting-entry-input accounting-inline-field" });
     if (this.addingPerson) {
-      const addRow = wrap.createDiv({ cls: "accounting-entry-row" });
-      addRow.createEl("label", { text: t("entry.newPerson"), cls: "accounting-entry-label" });
-      const addCtrl = addRow.createDiv({ cls: "accounting-entry-control-group" });
-      const nameInput = addCtrl.createEl("input", { cls: "accounting-entry-input" });
+      const nameInput = ctrl.createEl("input", { cls: "accounting-inline-text", attr: { "data-field": "person" } });
       nameInput.type = "text";
       nameInput.placeholder = t("entry.personNamePlaceholder");
-      const curSel = addCtrl.createEl("select", { cls: "accounting-entry-input" });
-      curSel.style.flex = "0 0 80px";
-      curSel.style.minWidth = "0";
+      nameInput.value = this.newPersonName;
+      nameInput.addEventListener("input", () => {
+        this.newPersonName = nameInput.value;
+      });
+      const curSel = ctrl.createEl("select", { cls: "accounting-inline-cur" });
       for (const c of this.personCurrencyOptions()) {
         const o = curSel.createEl("option", { text: c });
         o.value = c;
         if (c === this.state.personCurrency) o.selected = true;
       }
       curSel.addEventListener("change", () => this.state.personCurrency = curSel.value);
-      const addBtn = addCtrl.createEl("button", {
-        text: t("entry.add"),
-        cls: "accounting-entry-mini-btn"
-      });
-      addBtn.onclick = async () => {
-        const name = nameInput.value.trim();
-        if (!name) return;
-        if (accountNameExists(this.accounts, name)) {
-          this.showError(t("account.err.nameExists"));
-          return;
-        }
-        const acc = this.adapter.newPersonAccount(name, this.state.personCurrency);
-        this.accounts = [...this.accounts, acc];
-        await this.adapter.writeMeta({ accounts: this.accounts, categories: this.categories });
-        this.state.person = acc.id;
+      const cancel = ctrl.createEl("button", { text: "\u2715", cls: "accounting-inline-btn" });
+      cancel.title = t("common.cancel");
+      cancel.setAttribute("aria-label", t("common.cancel"));
+      cancel.onclick = () => {
         this.addingPerson = false;
+        this.newPersonName = "";
         this.rerender();
       };
+    } else {
+      const sel = ctrl.createEl("select", { cls: "accounting-entry-input accounting-inline-main", attr: { "data-field": "person" } });
+      const placeholder = sel.createEl("option", { text: t("account.selectPlaceholder") });
+      placeholder.value = "";
+      if (!this.state.person) placeholder.selected = true;
+      fillAccountOptions(sel, this.accounts, this.state.person, includeHidden, this.accountTypeSettings, "person", this.baseCurrency);
+      sel.addEventListener("change", () => {
+        this.state.person = sel.value;
+        this.rerender();
+      });
     }
-    if (this.state.person && (this.state.direction === "lend" || this.state.direction === "borrow")) {
+    if (!this.addingPerson && this.state.person) {
       const personAcc = this.accounts.find((a) => a.id === this.state.person);
       if (personAcc) {
         const out = this.outstandingOf(this.state.person);
         const tag = out > 0 ? t("entry.receivable") : out < 0 ? t("entry.payable") : t("entry.nonePerson");
-        const hint = wrap.createDiv({ cls: "accounting-entry-balance-hint" });
-        hint.textContent = t("entry.personCurrentBase", { amount: formatMoney(out, personAcc.currency), state: tag });
-        row.after(hint);
+        ctrl.createDiv({ cls: "accounting-entry-account-bal", text: `${formatAmountPlain(Math.abs(out))} ${tag}` });
       }
+    }
+    if (!this.addingPerson) {
+      const toggle = ctrl.createEl("button", { text: "\uFF0B", cls: "accounting-inline-btn" });
+      toggle.onclick = () => {
+        this.addingPerson = true;
+        this.newPersonName = "";
+        this.state.personCurrency = this.accCurrency();
+        this.rerender();
+      };
     }
   }
   /** 新建对方账户的币种候选：常用币种（汇率表 key）∪ 现有账户已用 ∪ 本位币，去重排序。 */
@@ -10290,24 +10889,33 @@ var EntryModal = class extends import_obsidian14.Modal {
       direction: s.direction
     }, this.accountTypeSettings);
   }
-  /** 更新单个 overdraft 提示元素的文本与显隐（wouldBe 缺省→隐藏清空）。 */
-  applyOverdraftToEl(el, accountId, wouldBe) {
-    if (wouldBe == null) {
-      el.hide();
-      el.setText("");
-      return;
+  /** 透支软警告状态：每账户上一轮是否已透支（只在「不透支→透支」的越过零点沿提示一次）+ 全局冷却戳。 */
+  odWasNegative = /* @__PURE__ */ new Map();
+  odLastToastAt = 0;
+  /** 透支软警告（Notice 浮出 2s 自愈，不禁保存、零布局影响）：金额/账户变化时调用。
+   *  沿触发：仅账户由不透支变为透支的瞬间提示，持续为负不重复；全局 4s 冷却兜底表达式
+   *  打字中途反复穿越零点的抖动。弹窗打开时的既有透支不提示（打开路径不调本方法）。
+   *  ⚠ 回正复位必须显式做：overdraftWarnings 只返回仍为负的账户，改正后警告集为空、
+   *  负标记不会自行清零——遍历范围 = 当前警告 ∪ 上轮负值账户，缺位者一律复位。 */
+  maybeOverdraftToast() {
+    const warnings = this.overdraftWarnings();
+    const byId = new Map(warnings.map((w) => [w.accountId, w]));
+    const fresh = [];
+    const ids = /* @__PURE__ */ new Set([...byId.keys(), ...this.odWasNegative.keys()]);
+    for (const id of ids) {
+      const was = this.odWasNegative.get(id) ?? false;
+      const w = byId.get(id);
+      this.odWasNegative.set(id, w !== void 0);
+      if (w && !was) fresh.push(w);
     }
-    const acc = this.accounts.find((a) => a.id === accountId);
-    el.setText("\u26A0\uFE0F " + t("entry.overdraftWarnShort", { amount: formatMoney(wouldBe, acc?.currency ?? this.baseCurrency) }));
-    el.show();
-  }
-  /** 金额变化时局部刷新所有 overdraft 提示（不触发全量 rerender，避免干扰正在使用的计算器键盘）。 */
-  updateOverdraftHints() {
-    const byId = new Map(this.overdraftWarnings().map((w) => [w.accountId, w.wouldBe]));
-    this.fieldContainer?.querySelectorAll("[data-overdraft-account]").forEach((el) => {
-      const id = el.getAttribute("data-overdraft-account");
-      if (id) this.applyOverdraftToEl(el, id, byId.get(id));
-    });
+    if (fresh.length === 0) return;
+    const now = Date.now();
+    if (now - this.odLastToastAt < 4e3) return;
+    this.odLastToastAt = now;
+    for (const w of fresh) {
+      const acc = this.accounts.find((a) => a.id === w.accountId);
+      new import_obsidian15.Notice(t("entry.overdraftToast", { account: acc?.name ?? "", amount: formatMoney(w.wouldBe, acc?.currency ?? this.baseCurrency) }), 2e3);
+    }
   }
   /** 对方人账户当前已签余额（>0 应收 / <0 应付），移动端仅新建无需排除本对。 */
   outstandingOf(personId) {
@@ -10333,34 +10941,23 @@ var EntryModal = class extends import_obsidian14.Modal {
     if (!el) return;
     const s = this.state;
     const dir = s.direction;
-    if (dir !== "collect" && dir !== "repay") {
+    if (dir !== "collect" && dir !== "repay" || !s.person) {
       el.setText("");
       return;
     }
-    if (!s.person) {
-      el.setText(t("entry.err.personFirst"));
+    if (!s.settle) {
+      el.setText(t("entry.settleHint"));
       return;
     }
     const outstanding = this.outstandingOf(s.person);
     const pc = this.accounts.find((a) => a.id === s.person)?.currency ?? this.baseCurrency;
     const paid = amountValueOr(s.amount);
-    const owe = Math.abs(outstanding);
-    const sign = outstanding > 0 ? t("entry.receivable") : outstanding < 0 ? t("entry.payable") : t("entry.none");
-    let text = t("entry.outstandingBase", { amount: formatMoney(owe, pc), state: sign });
-    const dirOk = dir === "collect" ? outstanding > 0 : outstanding < 0;
-    if (!dirOk && outstanding !== 0) {
-      text += dir === "collect" ? t("entry.settleDirMismatchCollect") : t("entry.settleDirMismatchRepay");
-    } else if (s.settle) {
-      try {
-        const o = deriveSettlementDiff(outstanding, paid, dir, settlementLabels());
-        text += o.kind === "exact" ? t("entry.settleExact") : t("entry.settleWriteoff", { amount: formatMoney(o.amount, pc), category: o.category, flow: o.type === "expense" ? t("tx.type.expense") : t("tx.type.income") });
-      } catch {
-      }
-    } else {
-      const after = outstanding > 0 ? outstanding - paid : outstanding + paid;
-      text += t("entry.settlePartial", { amount: formatMoney(round2(after), pc) });
+    try {
+      const o = deriveSettlementDiff(outstanding, paid, dir, settlementLabels());
+      el.setText(o.kind === "exact" ? t("entry.settleExact") : t("entry.settleWriteoff", { amount: formatMoney(o.amount, pc), category: o.category, flow: o.type === "expense" ? t("tx.type.expense") : t("tx.type.income") }));
+    } catch {
+      el.setText("");
     }
-    el.setText(text);
   }
   /** 「← 来自备注」来源提示：金额非空且等于备注识别值时显示（用户改值后自动消失）。 */
   updateFromNoteHint() {
@@ -10422,11 +11019,61 @@ var EntryModal = class extends import_obsidian14.Modal {
     this.onSubmitted();
     this.close();
   }
-  showError(msg) {
+  showError(msg, fieldKey) {
     this.errorEl.empty();
     this.errorEl.createEl("div", { text: msg, cls: "accounting-error" });
+    if (fieldKey) this.revealField(fieldKey);
   }
-  async submitRecurring() {
+  /** 提交失败定位：把首个未过字段滚入可视区并就地红闪（notification-style §3.4 贴位 + §5「在哪」）。
+   *  滚动走字段滚动区最短距离（不用 scrollIntoView 居中——会连带滚外层，见 keyboardAvoidance 同款注释）；
+   *  红闪复用 flashAmountError 的类切换定时器（WKWebView 不用 CSS 动画）。 */
+  revealField(key) {
+    const el = this.fieldContainer?.querySelector(`[data-field="${key}"]`);
+    if (!(el instanceof HTMLElement)) return;
+    const sc = this.fieldContainer?.querySelector(".accounting-entry-fields-scroll");
+    if (sc) {
+      const er = el.getBoundingClientRect();
+      const cr = sc.getBoundingClientRect();
+      const MARGIN = 12;
+      let to = null;
+      if (er.top < cr.top) to = sc.scrollTop + (er.top - cr.top - MARGIN);
+      else if (er.bottom > cr.bottom) to = sc.scrollTop + (er.bottom - cr.bottom + MARGIN);
+      if (to != null) sc.scrollTo({ top: to, behavior: "auto" });
+    }
+    flashAmountError(el);
+  }
+  /** 保存前落库「新建对方」（原「添加」按钮的职责前移到保存）：借贷内联输入里填了名字，
+   *  就在提交记账时创建对方账户并选中它。名字为空/重名 → 就地报错并定位到对方行，返回 false。
+   *  仅借贷类型生效——切走类型后遗留的新建档不落库（避免记支出时凭空建出对方账户）。 */
+  async commitNewPerson() {
+    if (!this.addingPerson || this.state.type !== "loan") return true;
+    const name = this.newPersonName.trim();
+    if (!name) {
+      this.showError(t("entry.err.personOrCreate"), "person");
+      return false;
+    }
+    if (accountNameExists(this.accounts, name)) {
+      this.showError(t("account.err.nameExists"), "person");
+      return false;
+    }
+    const acc = this.adapter.newPersonAccount(name, this.state.personCurrency);
+    this.accounts = [...this.accounts, acc];
+    try {
+      await this.adapter.writeMeta({ accounts: this.accounts, categories: this.categories });
+    } catch (e) {
+      this.accounts = this.accounts.filter((a) => a.id !== acc.id);
+      this.showError(t("entry.saveFailed", { msg: formatError(e) }), "person");
+      return false;
+    }
+    this.state.person = acc.id;
+    this.addingPerson = false;
+    this.newPersonName = "";
+    return true;
+  }
+  /** 提交周期账规则（校验 → 写 recurring.json → 生成到期交易）。
+   *  stay=true（编辑弹窗「应用」路径，2026-12-22 定稿）：落盘后**留在本页**继续编辑——
+   *  应用即保存，但不重开设置页、不关窗；后续改动再按「保存」走 stay=false 完整收尾。 */
+  async submitRecurring(stay = false) {
     const s = this.state;
     const amtRes = evaluateAmount(s.amount);
     if (!amtRes.ok || amtRes.value <= 0) {
@@ -10438,19 +11085,20 @@ var EntryModal = class extends import_obsidian14.Modal {
     const rateRes = evaluateAmount(s.rate);
     const rateVal = rateRes.ok && rateRes.value > 0 ? round2(rateRes.value) : void 0;
     if (!this.schedule.name.trim()) {
-      this.showError(t("entry.err.ruleName"));
+      this.showError(t("entry.err.ruleName"), "ruleName");
+      if (this.recurringMode !== "none") this.openRecurringEdit();
       return;
     }
     if (s.type === "expense" || s.type === "income") {
-      if (!s.account) return this.showError(t("entry.err.account"));
-      if (!s.category) return this.showError(t("entry.err.category"));
+      if (!s.account) return this.showError(t("entry.err.account"), "account");
+      if (!s.category) return this.showError(t("entry.err.category"), "category");
     } else if (s.type === "transfer") {
-      if (!s.fromAccount) return this.showError(t("entry.err.fromAccount"));
-      if (!s.toAccount) return this.showError(t("entry.err.toAccount"));
-      if (s.fromAccount === s.toAccount) return this.showError(t("entry.err.sameAccount"));
+      if (!s.fromAccount) return this.showError(t("entry.err.fromAccount"), "fromAccount");
+      if (!s.toAccount) return this.showError(t("entry.err.toAccount"), "toAccount");
+      if (s.fromAccount === s.toAccount) return this.showError(t("entry.err.sameAccount"), "fromAccount");
     } else {
-      if (!s.account) return this.showError(t("entry.err.selfAccount"));
-      if (!s.person) return this.showError(t("entry.err.personOrCreate"));
+      if (!s.account) return this.showError(t("entry.err.selfAccount"), "account");
+      if (!s.person) return this.showError(t("entry.err.personOrCreate"), "person");
     }
     const rule = entryToRule(
       {
@@ -10481,12 +11129,14 @@ var EntryModal = class extends import_obsidian14.Modal {
       if (generated.length > 0) {
         await this.adapter.appendEvents(generated);
       }
-      new import_obsidian14.Notice(
-        generated.length > 0 ? t("entry.ruleSavedGenerated", { n: generated.length }) : t("entry.ruleSavedNoDue")
+      new import_obsidian15.Notice(
+        generated.length > 0 ? t("entry.ruleSavedGenerated", { n: generated.length }) : t("entry.ruleSavedNoDue"),
+        2e3
       );
     } catch (e) {
       return this.showError(t("entry.ruleSaveFailed", { msg: formatError(e) }));
     }
+    if (stay) return;
     if (this.onRecurringSaved) this.onRecurringSaved();
     else this.onSubmitted();
     this.close();
@@ -10501,6 +11151,8 @@ var EntryModal = class extends import_obsidian14.Modal {
       return;
     }
     const amount = round2(amtRes.value);
+    const wasAddingPerson = this.addingPerson;
+    if (!await this.commitNewPerson()) return;
     if (this.repeatOn) {
       return this.submitRecurring();
     }
@@ -10518,24 +11170,24 @@ var EntryModal = class extends import_obsidian14.Modal {
       note: s.note.trim() || void 0
     };
     if (s.type === "expense" || s.type === "income") {
-      if (!s.account) return this.showError(t("entry.err.account"));
-      if (!s.category) return this.showError(t("entry.err.category"));
+      if (!s.account) return this.showError(t("entry.err.account"), "account");
+      if (!s.category) return this.showError(t("entry.err.category"), "category");
       base.account = s.account;
       base.category = s.category;
       if (entryCurrency !== this.baseCurrency) base.rate = rateVal;
     } else if (s.type === "transfer") {
-      if (!s.fromAccount) return this.showError(t("entry.err.fromAccount"));
-      if (!s.toAccount) return this.showError(t("entry.err.toAccount"));
-      if (s.fromAccount === s.toAccount) return this.showError(t("entry.err.sameAccount"));
+      if (!s.fromAccount) return this.showError(t("entry.err.fromAccount"), "fromAccount");
+      if (!s.toAccount) return this.showError(t("entry.err.toAccount"), "toAccount");
+      if (s.fromAccount === s.toAccount) return this.showError(t("entry.err.sameAccount"), "fromAccount");
       if (this.fromCurrency() !== this.toCurrency()) {
-        if (toAmountVal == null) return this.showError(t("entry.err.crossTransferAmount"));
+        if (toAmountVal == null) return this.showError(t("entry.err.crossTransferAmount"), "toAmount");
         base.toAmount = toAmountVal;
       }
       base.fromAccount = s.fromAccount;
       base.toAccount = s.toAccount;
     } else {
-      if (!s.account) return this.showError(t("entry.err.selfAccount"));
-      if (!s.person) return this.showError(t("entry.err.personOrCreate"));
+      if (!s.account) return this.showError(t("entry.err.selfAccount"), "account");
+      if (!s.person) return this.showError(t("entry.err.personOrCreate"), "person");
       if ((s.direction === "collect" || s.direction === "repay") && s.settle) {
         return this.submitSettlement(amount, s.direction);
       }
@@ -10560,9 +11212,10 @@ var EntryModal = class extends import_obsidian14.Modal {
       this.onSubmitted(ev.id, ev.account ?? ev.fromAccount);
       return this.close();
     }
+    if (wasAddingPerson && !this.addingPerson) this.rerender();
     this.syncAmount("");
     this.errorEl.empty();
-    new import_obsidian14.Notice(t("entry.saved"));
+    new import_obsidian15.Notice(t("entry.saved"), 2e3);
   }
   /** 走 Obsidian 原生关闭：pop 全局 keymap scope（Modal.open 时 push 的 Escape/Tab 捕获）并恢复焦点，
    *  再由基类回调 onClose。默认关闭动画已被 inline animation/transition:none 中和，仍是即时摘除——
@@ -10583,7 +11236,7 @@ var EntryModal = class extends import_obsidian14.Modal {
 };
 
 // src/reportModal.ts
-var import_obsidian15 = require("obsidian");
+var import_obsidian16 = require("obsidian");
 var RANGE_OPTIONS = [
   { key: "thisMonth", i18nKey: "report.range.thisMonth" },
   { key: "last1m", i18nKey: "report.range.last1m" },
@@ -10598,7 +11251,7 @@ var VIEW_OPTIONS = [
 ];
 var lastReportView = "trend";
 var TOP_N = 5;
-var ReportModal = class extends import_obsidian15.Modal {
+var ReportModal = class extends InstantCloseModal {
   constructor(app, adapter, navCtx, slide, onSwitchLedger, onOpened) {
     super(app);
     this.adapter = adapter;
@@ -10650,30 +11303,22 @@ var ReportModal = class extends import_obsidian15.Modal {
    * 分类下钻到流水列表编辑/删除后回调本页时数据已变，必须重读；时间段/展开切换不会改数据，用 render()。
    */
   async reloadData() {
-    try {
-      const events = await this.adapter.loadLog();
-      this.transactions = foldEvents(events);
+    const [log, base, meta, rates] = await Promise.allSettled([
+      this.adapter.loadLog(),
+      this.adapter.readBaseCurrency(),
+      this.adapter.readMeta(),
+      this.adapter.readRates()
+    ]);
+    if (log.status === "fulfilled") {
+      this.transactions = foldEvents(log.value);
       this.loadFailed = false;
-    } catch {
+    } else {
       this.transactions = [];
       this.loadFailed = true;
     }
-    try {
-      this.baseCurrency = await this.adapter.readBaseCurrency();
-    } catch {
-      this.baseCurrency = "CNY";
-    }
-    try {
-      const meta = await this.adapter.readMeta();
-      this.accounts = meta.accounts;
-    } catch {
-      this.accounts = [];
-    }
-    try {
-      this.rates = await this.adapter.readRates();
-    } catch {
-      this.rates = {};
-    }
+    this.baseCurrency = base.status === "fulfilled" ? base.value : "CNY";
+    this.accounts = meta.status === "fulfilled" ? meta.value.accounts : [];
+    this.rates = rates.status === "fulfilled" ? rates.value : {};
     this.render();
   }
   /** 用已缓存的 transactions 重渲染（时间段/展开切换用，不读磁盘）。 */
@@ -10707,16 +11352,17 @@ var ReportModal = class extends import_obsidian15.Modal {
         contentEl: this.contentEl,
         views: VIEW_OPTIONS.map((o) => ({ key: o.key, label: t(o.i18nKey) })),
         current: () => this.view,
-        onSwitch: (key) => this.switchView(key)
+        onSwitch: (key, dir) => this.switchView(key, dir)
       });
     }
     this.viewTabs.setView(this.view);
   }
-  switchView(key) {
+  switchView(key, dir) {
     if (this.view === key) return;
     this.view = key;
     lastReportView = key;
     this.render();
+    if (dir) playViewEnter(this.contentEl, dir);
   }
   /** 统一底部导航条（current='report'）。 */
   renderNav() {
@@ -10735,7 +11381,7 @@ var ReportModal = class extends import_obsidian15.Modal {
       return;
     }
     const totals = periodTotals(this.transactions, start, end, { base: this.baseCurrency });
-    this.renderTotals(container, totals);
+    this.renderTotals(container, totals, earliest);
     const { points: trendPoints, gran: trendGran } = rangeTrend(this.transactions, this.range, { base: this.baseCurrency, earliestData: earliest });
     this.renderTrend(container, trendPoints, trendGran);
     const { points: nwPoints, gran: nwGran } = rangeNetWorthTrend(this.transactions, this.accounts, this.range, { base: this.baseCurrency, rates: this.rates, earliestData: earliest });
@@ -10758,12 +11404,29 @@ var ReportModal = class extends import_obsidian15.Modal {
       };
     }
   }
-  renderTotals(container, totals) {
+  /** 收支结余三数字卡：整卡可点 → 下钻当前区间流水（收入/支出按类型、结余=整期全部），
+   *  与趋势明细卡同一 drill 模式（role/tabindex/键盘触发，整卡热区）；区间 = 时间段选择器当前值。 */
+  renderTotals(container, totals, earliest) {
     const cards = container.createDiv({ cls: "accounting-stat-cards" });
-    renderStatCard(cards, t("report.stat.income"), formatMoneyInt(totals.income, this.baseCurrency), "accounting-stat-income");
-    renderStatCard(cards, t("report.stat.expense"), formatMoneyInt(totals.expense, this.baseCurrency), "accounting-stat-expense");
+    const { start, end } = rangeDateBounds(this.range, earliest);
+    const drill = (flow) => this.navCtx.openList(void 0, void 0, true, { category: "", uncategorized: false, flow, start, end }, () => this.reloadData());
+    const clickable = (card, onClick) => {
+      card.addClass("accounting-stat-card-link");
+      card.setAttribute("title", t("report.trend.cardDrillHint"));
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.onclick = onClick;
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      });
+    };
+    clickable(renderStatCard(cards, t("report.stat.income"), formatMoneyInt(totals.income, this.baseCurrency), "accounting-stat-income"), () => drill("income"));
+    clickable(renderStatCard(cards, t("report.stat.expense"), formatMoneyInt(totals.expense, this.baseCurrency), "accounting-stat-expense"), () => drill("expense"));
     const surplusCls = totals.surplus < 0 ? "accounting-stat-expense" : "accounting-stat-income";
-    renderStatCard(cards, t("report.stat.surplus"), formatMoneyInt(totals.surplus, this.baseCurrency), surplusCls);
+    clickable(renderStatCard(cards, t("report.stat.surplus"), formatMoneyInt(totals.surplus, this.baseCurrency), surplusCls), () => drill("all"));
   }
   renderCategoryBars(container, title, slices, flow, expanded, earliest) {
     const section = container.createDiv({ cls: "accounting-section" });
@@ -10842,26 +11505,47 @@ var ReportModal = class extends import_obsidian15.Modal {
       section.createEl("div", { text: t("report.noData"), cls: "accounting-empty-mini" });
       return;
     }
-    const wrap = section.createDiv({ cls: "accounting-trend-chart-wrap" });
+    const wrap = section.createDiv({ cls: "accounting-trend-chart-wrap", attr: { "data-no-swipe": "" } });
     const info = section.createDiv({ cls: "accounting-trend-info" });
     info.createEl("span", { text: t("report.trend.clickHint"), cls: "accounting-trend-info-hint" });
     this.renderTrendSvg(wrap, points, gran, container.clientWidth, (i) => {
       const p = points[i];
       if (!p) return;
       info.empty();
-      const bucket = info.createEl("span", { cls: "accounting-trend-info-bucket" });
-      bucket.textContent = gran === "year" ? p.bucket : t("report.trend.monthSuffix", { bucket: p.bucket.slice(5) });
       const cells = info.createDiv({ cls: "accounting-trend-info-cells" });
-      this.appendTrendInfoCell(cells, t("report.stat.income"), p.income, "income");
-      this.appendTrendInfoCell(cells, t("report.stat.expense"), p.expense, "expense");
-      this.appendTrendInfoCell(cells, t("report.stat.surplus"), p.surplus, p.surplus < 0 ? "expense" : "income");
+      const { start, end } = this.bucketDrillRange(p.bucket, gran);
+      const drill = (flow) => this.navCtx.openList(void 0, void 0, true, { category: "", uncategorized: false, flow, start, end }, () => this.reloadData());
+      this.appendTrendInfoCell(cells, t("report.stat.income"), p.income, "income", () => drill("income"));
+      this.appendTrendInfoCell(cells, t("report.stat.expense"), p.expense, "expense", () => drill("expense"));
+      this.appendTrendInfoCell(cells, t("report.stat.surplus"), p.surplus, p.surplus < 0 ? "expense" : "income", () => drill("all"));
     });
   }
-  /** 趋势明细行单个数字格（点击柱子后填充）。结余随正负上色（正=收入绿、负=支出红）。 */
-  appendTrendInfoCell(parent, label, amount, cls) {
+  /** 趋势明细行单个数字格（点击柱子后填充）。结余随正负上色（正=收入绿、负=支出红）。
+   *  金额取整显示（formatMoneyInt，与上方三数字卡同口径）；onClick 非空时整格可点 →
+   *  下钻该桶流水（对齐分类条 clickable 范式：role/tabindex/键盘触发）。 */
+  appendTrendInfoCell(parent, label, amount, cls, onClick) {
     const cell = parent.createDiv({ cls: `accounting-trend-info-cell accounting-trend-info-${cls}` });
     cell.createEl("span", { text: label, cls: "accounting-trend-info-cell-label" });
-    cell.createEl("span", { text: formatMoney(amount, this.baseCurrency), cls: "accounting-trend-info-cell-value" });
+    cell.createEl("span", { text: formatMoneyInt(amount, this.baseCurrency), cls: "accounting-trend-info-cell-value" });
+    if (onClick) {
+      cell.addClass("accounting-trend-info-cell-link");
+      cell.setAttribute("title", t("report.trend.cardDrillHint"));
+      cell.setAttribute("role", "button");
+      cell.setAttribute("tabindex", "0");
+      cell.onclick = onClick;
+      cell.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      });
+    }
+  }
+  /** 趋势桶 → 流水下钻区间（date 串、整天包含）：月桶 'YYYY-MM' → 当月首日~末日；年桶 'YYYY' → 全年。 */
+  bucketDrillRange(bucket, gran) {
+    if (gran === "year") return { start: `${bucket}-01-01`, end: `${bucket}-12-31` };
+    const last = new Date(Number(bucket.slice(0, 4)), Number(bucket.slice(5, 7)), 0).getDate();
+    return { start: `${bucket}-01`, end: `${bucket}-${String(last).padStart(2, "0")}` };
   }
   /**
    * 净值趋势（总资产/总负债/净资产三条线）：与 renderTrend 同区间/同粒度，但每点是「截止该桶末」的
@@ -10879,15 +11563,13 @@ var ReportModal = class extends import_obsidian15.Modal {
       section.createEl("div", { text: t("report.noData"), cls: "accounting-empty-mini" });
       return;
     }
-    const wrap = section.createDiv({ cls: "accounting-trend-chart-wrap" });
+    const wrap = section.createDiv({ cls: "accounting-trend-chart-wrap", attr: { "data-no-swipe": "" } });
     const info = section.createDiv({ cls: "accounting-trend-info" });
     info.createEl("span", { text: t("report.netWorth.clickHint"), cls: "accounting-trend-info-hint" });
     this.renderNetWorthSvg(wrap, points, gran, container.clientWidth, (i) => {
       const p = points[i];
       if (!p) return;
       info.empty();
-      const bucket = info.createEl("span", { cls: "accounting-trend-info-bucket" });
-      bucket.textContent = gran === "year" ? p.bucket : t("report.trend.monthSuffix", { bucket: p.bucket.slice(5) });
       const cells = info.createDiv({ cls: "accounting-trend-info-cells" });
       this.appendNwInfoCell(cells, t("report.netWorth.totalAssets"), p.totalAssets, "assets");
       this.appendNwInfoCell(cells, t("report.netWorth.totalLiabilities"), p.totalLiabilities, "liab");
@@ -10897,7 +11579,7 @@ var ReportModal = class extends import_obsidian15.Modal {
   appendNwInfoCell(parent, label, amount, cls) {
     const cell = parent.createDiv({ cls: `accounting-trend-info-cell accounting-nw-info-${cls}` });
     cell.createEl("span", { text: label, cls: "accounting-trend-info-cell-label" });
-    cell.createEl("span", { text: formatMoney(amount, this.baseCurrency), cls: "accounting-trend-info-cell-value" });
+    cell.createEl("span", { text: formatMoneyInt(amount, this.baseCurrency), cls: "accounting-trend-info-cell-value" });
   }
   /**
    * SVG 绘制净值图：总资产/总负债（线）+ 净资产（蓝柱，置于线下层）。零基线居中，正区 posH、负区 negH
@@ -10994,6 +11676,7 @@ var ReportModal = class extends import_obsidian15.Modal {
       svg.appendChild(lbl);
     });
     if (onSelect) {
+      const hits = [];
       points.forEach((_p, i) => {
         const hit = el("rect");
         hit.setAttribute("x", String(padL + i * colW));
@@ -11001,8 +11684,12 @@ var ReportModal = class extends import_obsidian15.Modal {
         hit.setAttribute("width", String(colW));
         hit.setAttribute("height", String(baselineY + negH));
         hit.setAttribute("class", "accounting-trend-hit");
-        hit.addEventListener("click", () => onSelect(i));
+        hit.addEventListener("click", () => {
+          hits.forEach((h, j) => h.classList.toggle("accounting-trend-hit-active", j === i));
+          onSelect(i);
+        });
         svg.appendChild(hit);
+        hits.push(hit);
       });
     }
     parent.appendChild(svg);
@@ -11155,6 +11842,7 @@ var ReportModal = class extends import_obsidian15.Modal {
       svg.appendChild(de);
     });
     if (onSelect) {
+      const hits = [];
       for (let i = 0; i < points.length; i++) {
         const hit = el("rect");
         hit.setAttribute("x", String(padL + i * colW));
@@ -11162,8 +11850,12 @@ var ReportModal = class extends import_obsidian15.Modal {
         hit.setAttribute("width", String(colW));
         hit.setAttribute("height", String(H));
         hit.setAttribute("class", "accounting-trend-hit");
-        hit.addEventListener("click", () => onSelect(i));
+        hit.addEventListener("click", () => {
+          hits.forEach((h, j) => h.classList.toggle("accounting-trend-hit-active", j === i));
+          onSelect(i);
+        });
         svg.appendChild(hit);
+        hits.push(hit);
       }
     }
     parent.appendChild(svg);
@@ -11184,8 +11876,8 @@ var ReportModal = class extends import_obsidian15.Modal {
 };
 
 // src/settingsModal.ts
-var import_obsidian16 = require("obsidian");
-var SettingsModal = class extends import_obsidian16.Modal {
+var import_obsidian17 = require("obsidian");
+var SettingsModal = class extends InstantCloseModal {
   constructor(app, settingsTab, navCtx, slide, onSwitchLedger, onOpened) {
     super(app);
     this.settingsTab = settingsTab;
@@ -11248,6 +11940,7 @@ var SettingsModal = class extends import_obsidian16.Modal {
     this.settingsTab.renderInto(this.contentEl, onSwitch, this.modalEl);
     this.swipeTabs = bindSwipeTabs({
       host: this.contentEl,
+      ...VIEW_FLICK,
       onNext: () => this.settingsTab.switchTab(1),
       onPrev: () => this.settingsTab.switchTab(-1)
     });
@@ -11268,10 +11961,10 @@ var SettingsModal = class extends import_obsidian16.Modal {
 };
 
 // src/transactionListModal.ts
-var import_obsidian20 = require("obsidian");
+var import_obsidian21 = require("obsidian");
 
 // src/accountMultiPicker.ts
-var import_obsidian17 = require("obsidian");
+var import_obsidian18 = require("obsidian");
 function accountFilterLabel(ids, accounts, baseCurrency) {
   if (ids.length === 0) return t("txList.allAccounts");
   if (ids.length === 1) {
@@ -11281,7 +11974,7 @@ function accountFilterLabel(ids, accounts, baseCurrency) {
   }
   return t("txList.selectedAccountsCount", { n: ids.length });
 }
-var AccountMultiPickerModal = class extends import_obsidian17.Modal {
+var AccountMultiPickerModal = class extends InstantCloseModal {
   constructor(app, opts) {
     super(app);
     this.opts = opts;
@@ -11297,7 +11990,7 @@ var AccountMultiPickerModal = class extends import_obsidian17.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian17.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian18.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     const titleRow = contentEl.createDiv({ cls: "accounting-picker-title-row" });
     titleRow.createEl("div", { text: t("txList.accountFilterTitle"), cls: "accounting-action-title" });
     this.countEl = titleRow.createDiv({ cls: "accounting-picker-count" });
@@ -11371,14 +12064,14 @@ var AccountMultiPickerModal = class extends import_obsidian17.Modal {
 };
 
 // src/batchModifyModal.ts
-var import_obsidian18 = require("obsidian");
+var import_obsidian19 = require("obsidian");
 var TYPES2 = [
   { key: "expense", i18nKey: "tx.type.expense" },
   { key: "income", i18nKey: "tx.type.income" },
   { key: "transfer", i18nKey: "tx.type.transfer" },
   { key: "loan", i18nKey: "tx.type.loan" }
 ];
-var BatchModifyModal = class extends import_obsidian18.Modal {
+var BatchModifyModal = class extends InstantCloseModal {
   constructor(app, adapter, transactions, baseUpdatedAtById, accounts, categories, accountTypeSettings, onDone) {
     super(app);
     this.adapter = adapter;
@@ -11412,7 +12105,7 @@ var BatchModifyModal = class extends import_obsidian18.Modal {
   keyboardBound = false;
   async onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian18.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian19.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("accounting-modal");
@@ -11668,10 +12361,10 @@ var BatchModifyModal = class extends import_obsidian18.Modal {
       const fresh = await this.adapter.loadLog();
       const latestUpdatedAt = latestUpdatedAtById(fresh);
       for (const tx of this.transactions) {
-        const current2 = latestUpdatedAt.get(tx.id);
+        const current = latestUpdatedAt.get(tx.id);
         const base = this.baseUpdatedAtById.get(tx.id) ?? "";
-        if (hasUpdatedSince(current2, base)) {
-          new import_obsidian18.Notice(t("txList.concurrencyConflict"));
+        if (hasUpdatedSince(current, base)) {
+          new import_obsidian19.Notice(t("txList.concurrencyConflict"));
           this.onDone();
           this.close();
           return;
@@ -11689,13 +12382,13 @@ var BatchModifyModal = class extends import_obsidian18.Modal {
       if (events.length > 0) {
         await this.adapter.appendEvents(events);
       }
-      new import_obsidian18.Notice(t("batch.updatedN", { n: events.length }));
+      new import_obsidian19.Notice(t("batch.updatedN", { n: events.length }), 2e3);
       this.onDone();
       this.close();
     } catch (e) {
       const msg = t("batch.failed", { msg: formatError(e) });
       this.showError(msg);
-      new import_obsidian18.Notice(msg);
+      new import_obsidian19.Notice(msg);
     } finally {
       this.submitting = false;
     }
@@ -11717,8 +12410,8 @@ var BatchModifyModal = class extends import_obsidian18.Modal {
 };
 
 // src/transactionDetailModal.ts
-var import_obsidian19 = require("obsidian");
-var TransactionDetailModal = class extends import_obsidian19.Modal {
+var import_obsidian20 = require("obsidian");
+var TransactionDetailModal = class extends InstantCloseModal {
   constructor(app, adapter, transaction, accounts, categories, allTransactions, onUpdated, navCtx) {
     super(app);
     this.adapter = adapter;
@@ -11739,7 +12432,7 @@ var TransactionDetailModal = class extends import_obsidian19.Modal {
   async onOpen() {
     this.opened = true;
     this.modalEl.addClass("accounting-detail-sheet");
-    if (!import_obsidian19.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian20.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     this.contentEl.addClass("accounting-modal");
     this.containerEl.addEventListener("click", this.onBackdropClick);
     try {
@@ -11871,7 +12564,8 @@ var TransactionDetailModal = class extends import_obsidian19.Modal {
     };
     btnRow.createEl("button", {
       text: t("common.delete"),
-      cls: "accounting-btn-danger"
+      // 弱化：与同排 secondary 键同视觉（2026-12-22 用户裁定「删除钮不比旁边显眼」），confirm 把关
+      cls: "accounting-btn-secondary"
     }).onclick = async () => {
       await this.deleteTransaction();
     };
@@ -11992,7 +12686,7 @@ function nextConflictNotice(prevSig, conflicts) {
   const sig = conflicts.map((c) => c.id).slice().sort().join(",");
   return { sig, notify: sig !== prevSig };
 }
-var TransactionListModal = class extends import_obsidian20.Modal {
+var TransactionListModal = class extends InstantCloseModal {
   constructor(app, adapter, presetAccountId, navCtx, slide, presetRecurringRuleId, drillDown, categoryDrill, onDataChanged, onSwitchLedger, onOpened) {
     super(app);
     this.adapter = adapter;
@@ -12010,14 +12704,15 @@ var TransactionListModal = class extends import_obsidian20.Modal {
       // 结束日 = 当天，配合「整天包含」语义把今天完整包进来
       start: categoryDrill?.start ?? (hasPreset ? "1970-01-01" : monthsAgoDateInput(12)),
       end: categoryDrill?.end ?? todayDateInput(),
-      types: categoryDrill ? [categoryDrill.flow] : [],
+      types: categoryDrill && categoryDrill.flow !== "all" ? [categoryDrill.flow] : [],
       keyword: "",
       accounts: presetAccountId ? [presetAccountId] : [],
       recurringRuleId: presetRecurringRuleId ?? "",
       category: categoryDrill?.uncategorized ? "" : categoryDrill?.category ?? "",
       uncategorized: categoryDrill?.uncategorized ?? false,
       quickActive: hasCategoryPreset ? null : hasPreset ? "all" : "year",
-      sort: "time-desc"
+      // 报表下钻（分类条/趋势卡）默认金额高→低：分析视角先看大头；账户/周期账等其余入口保持时间序
+      sort: categoryDrill ? "amount-desc" : "time-desc"
     };
   }
   accounts = [];
@@ -12284,7 +12979,8 @@ var TransactionListModal = class extends import_obsidian20.Modal {
       });
     }
   }
-  /** 排序栏：独立于筛选卡片（排序是 ordering 而非筛选维度），置于卡片下方、「排序」+下拉同一行；弱化样式。 */
+  /** 排序栏：独立于筛选卡片（排序是 ordering 而非筛选维度），置于卡片下方、「排序」+档位钮同一行；
+   *  档位钮盒模型与右侧图标钮/新建账户按钮统一（--ac-control-h-compact 高，样式见 styles.css）。 */
   renderSortBar(container) {
     const bar = container.createDiv({ cls: "accounting-sort-bar" });
     bar.createSpan({ text: t("txList.sortLabel"), cls: "accounting-sort-label" });
@@ -12301,25 +12997,40 @@ var TransactionListModal = class extends import_obsidian20.Modal {
         open();
       }
     });
-    const selectBtn = bar.createEl("button", {
-      text: this.selectMode ? t("common.done") : t("txList.select"),
-      cls: "accounting-batch-toggle"
-    });
-    selectBtn.onclick = () => {
-      this.selectMode = !this.selectMode;
-      if (!this.selectMode) this.selectedIds.clear();
-      this.render();
+    const createSelectBtn = (pushRight) => {
+      const selectBtn = bar.createEl("button", { cls: "accounting-batch-toggle accounting-batch-toggle--icon" });
+      if (pushRight) selectBtn.addClass("accounting-sort-right");
+      const syncSelectBtn = () => {
+        (0, import_obsidian21.setIcon)(selectBtn, this.selectMode ? "check" : "list-checks");
+        const label = this.selectMode ? t("common.done") : t("txList.select");
+        selectBtn.title = label;
+        selectBtn.setAttribute("aria-label", label);
+      };
+      syncSelectBtn();
+      selectBtn.onclick = () => {
+        this.selectMode = !this.selectMode;
+        if (!this.selectMode) this.selectedIds.clear();
+        this.render();
+      };
     };
     const isTimeSort = this.filter.sort === "time-desc" || this.filter.sort === "time-asc";
     if (!isTimeSort) {
-      bar.createSpan({ text: t("txList.flatSortHint"), cls: "accounting-sort-hint" });
+      createSelectBtn(true);
       return;
     }
-    if (this.filteredTransactions.length === 0) return;
-    const expandBtn = bar.createEl("button", {
-      text: this.allMonthsExpanded === true ? t("txList.collapseAll") : t("txList.expandAll"),
-      cls: "accounting-collapse-toggle"
-    });
+    if (this.filteredTransactions.length === 0) {
+      createSelectBtn(true);
+      return;
+    }
+    const setExpandIcon = (btn2, expanded) => {
+      (0, import_obsidian21.setIcon)(btn2, expanded ? "chevrons-down-up" : "chevrons-up-down");
+      const label = expanded ? t("txList.collapseAll") : t("txList.expandAll");
+      btn2.title = label;
+      btn2.setAttribute("aria-label", label);
+    };
+    const expandBtn = bar.createEl("button", { cls: "accounting-collapse-toggle accounting-collapse-toggle--icon" });
+    expandBtn.addClass("accounting-sort-right");
+    setExpandIcon(expandBtn, this.allMonthsExpanded === true);
     expandBtn.onclick = () => {
       const groups = this.contentEl.querySelectorAll("details.accounting-month-group");
       if (groups.length === 0) return;
@@ -12330,8 +13041,9 @@ var TransactionListModal = class extends import_obsidian20.Modal {
         det.open = wantExpand;
         if (wantExpand) this.ensureMonthRows(det);
       });
-      expandBtn.textContent = wantExpand ? t("txList.collapseAll") : t("txList.expandAll");
+      setExpandIcon(expandBtn, wantExpand);
     };
+    createSelectBtn(false);
   }
   /** 多选操作栏：全选（覆盖全部 filtered）· 取消 · 已选 N 条 · 批量修改/删除；操作组 margin-left:auto 固定靠右。 */
   renderBatchBar(container) {
@@ -12363,7 +13075,7 @@ var TransactionListModal = class extends import_obsidian20.Modal {
     const delDisabled = selected.length === 0;
     const delBtn = bar.createEl("button", {
       text: t("txList.batchDelete"),
-      cls: delDisabled ? "accounting-batch-go accounting-batch-go-disabled" : "accounting-batch-go accounting-batch-go-danger"
+      cls: "accounting-batch-go accounting-batch-go-danger"
     });
     if (delDisabled) {
       delBtn.setAttribute("disabled", "true");
@@ -12412,7 +13124,7 @@ var TransactionListModal = class extends import_obsidian20.Modal {
       const latestUpdatedAt = latestUpdatedAtById(fresh);
       for (const id of ids) {
         if (hasUpdatedSince(latestUpdatedAt.get(id), this.updatedAtById.get(id) ?? "")) {
-          new import_obsidian20.Notice(t("txList.concurrencyConflict"));
+          new import_obsidian21.Notice(t("txList.concurrencyConflict"));
           await this.reloadAndRender();
           return;
         }
@@ -12420,11 +13132,11 @@ var TransactionListModal = class extends import_obsidian20.Modal {
       const now = nowISO();
       const events = ids.map((id) => ({ op: "delete", targetId: id, updatedAt: now, source: "manual" }));
       await this.adapter.appendEvents(events);
-      new import_obsidian20.Notice(t("txList.deletedN", { n: events.length }));
+      new import_obsidian21.Notice(t("txList.deletedN", { n: events.length }));
       await this.onBatchDone();
     } catch (e) {
       const m = t("txList.batchDeleteFailed", { msg: formatError(e) });
-      new import_obsidian20.Notice(m);
+      new import_obsidian21.Notice(m);
     } finally {
       this.deleting = false;
     }
@@ -12705,7 +13417,7 @@ var TransactionListModal = class extends import_obsidian20.Modal {
     this.conflictIds = new Set(this.tiedConflicts.map((c) => c.id));
     const { sig, notify } = nextConflictNotice(this.prevConflictSig, this.tiedConflicts);
     if (notify) {
-      new import_obsidian20.Notice(t("tiedConflict.notice", { count: this.tiedConflicts.length }), 5e3);
+      new import_obsidian21.Notice(t("tiedConflict.notice", { count: this.tiedConflicts.length }), 5e3);
     }
     this.prevConflictSig = sig;
   }
@@ -12833,8 +13545,8 @@ async function openEntryRecurring(app, adapter, mode, onDone) {
 }
 
 // src/nativeSettingTab.ts
-var import_obsidian21 = require("obsidian");
-var AccountingNativeSettingTab = class extends import_obsidian21.PluginSettingTab {
+var import_obsidian22 = require("obsidian");
+var AccountingNativeSettingTab = class extends import_obsidian22.PluginSettingTab {
   constructor(app, host) {
     super(app, host);
     this.host = host;
@@ -12842,26 +13554,26 @@ var AccountingNativeSettingTab = class extends import_obsidian21.PluginSettingTa
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian21.Setting(containerEl).setName(t("nativeSettings.version.label")).setDesc(`v${this.host.manifest.version}`);
-    new import_obsidian21.Setting(containerEl).setName(t("nativeSettings.hideInApp.label")).setDesc(t("nativeSettings.hideInApp.desc")).addToggle((toggle) => {
+    new import_obsidian22.Setting(containerEl).setName(t("nativeSettings.version.label")).setDesc(`v${this.host.manifest.version}`);
+    new import_obsidian22.Setting(containerEl).setName(t("nativeSettings.hideInApp.label")).setDesc(t("nativeSettings.hideInApp.desc")).addToggle((toggle) => {
       toggle.setValue(this.host.settings.hideInAppSettings).onChange(async (value) => {
         this.host.settings.hideInAppSettings = value;
         setInAppSettingsHidden(value);
         try {
           await this.host.saveSettings();
         } catch (e) {
-          new import_obsidian21.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+          new import_obsidian22.Notice(t("entry.saveFailed", { msg: formatError(e) }));
         }
       });
     });
-    new import_obsidian21.Setting(containerEl).setName(t("nativeSettings.openInApp.label")).setDesc(t("nativeSettings.openInApp.desc")).addButton((btn) => {
+    new import_obsidian22.Setting(containerEl).setName(t("nativeSettings.openInApp.label")).setDesc(t("nativeSettings.openInApp.desc")).addButton((btn) => {
       btn.setButtonText(t("nativeSettings.openInApp.btn")).onClick(() => this.host.openSettings());
     });
   }
 };
 
 // src/onboardingModal.ts
-var import_obsidian22 = require("obsidian");
+var import_obsidian23 = require("obsidian");
 
 // src/currencyPicker.ts
 function createCurrencyPicker(parent, opts) {
@@ -13072,7 +13784,7 @@ function renderCreateLedgerForm(container, existing, handlers, opts = {}) {
 function defaultBaseCurrency() {
   return getLocale().toLowerCase().startsWith("zh") ? "CNY" : "USD";
 }
-var OnboardingModal = class extends import_obsidian22.Modal {
+var OnboardingModal = class extends InstantCloseModal {
   constructor(app, adapter, onComplete, onLocaleChange) {
     super(app);
     this.adapter = adapter;
@@ -13089,7 +13801,7 @@ var OnboardingModal = class extends import_obsidian22.Modal {
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
     contentEl.addClass("accounting-modal");
-    if (!import_obsidian22.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     this.renderLangSelect(contentEl);
     this.bodyEl = contentEl.createDiv("accounting-onboarding-body");
     await this.renderMainStep();
@@ -13141,7 +13853,7 @@ var OnboardingModal = class extends import_obsidian22.Modal {
       this.result = { action: "selected", ledger: folder };
       this.close();
     } catch (e) {
-      new import_obsidian22.Notice(t("onboarding.createSampleFailed", { msg: formatError(e) }));
+      new import_obsidian23.Notice(t("onboarding.createSampleFailed", { msg: formatError(e) }));
     }
   }
   /** 无账本时：提供示例账本创建和手动创建两个选项 */
@@ -13206,12 +13918,12 @@ var OnboardingModal = class extends import_obsidian22.Modal {
         onSubmit: async (name, alias, baseCurrency) => {
           try {
             const folder = await this.adapter.createLedger(name, alias || void 0, baseCurrency);
-            new import_obsidian22.Notice(t("onboarding.createdNotif", { name: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
+            new import_obsidian23.Notice(t("onboarding.createdNotif", { name: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
             this.result = { action: "created", ledger: folder };
             this.close();
             return true;
           } catch (e) {
-            new import_obsidian22.Notice(t("onboarding.createFailed", { msg: formatError(e) }));
+            new import_obsidian23.Notice(t("onboarding.createFailed", { msg: formatError(e) }));
             return false;
           }
         },
@@ -13228,12 +13940,73 @@ var OnboardingModal = class extends import_obsidian22.Modal {
 };
 
 // src/settings.ts
-var import_obsidian23 = require("obsidian");
+var import_obsidian25 = require("obsidian");
+
+// src/rateHistoryModal.ts
+var import_obsidian24 = require("obsidian");
+var SOURCE_KEYS = {
+  manual: "settings.currency.srcManual",
+  online: "settings.currency.srcOnline",
+  rebase: "settings.currency.srcRebase"
+};
+function changeText(ch) {
+  if (ch.old && ch.new) return `${ch.old.rate} \u2192 ${ch.new.rate}`;
+  if (ch.new) return `\u2192 ${ch.new.rate}`;
+  if (ch.old) return `${ch.old.rate} \u2192`;
+  return "";
+}
+var RateHistoryModal = class extends InstantCloseModal {
+  constructor(app, adapter) {
+    super(app);
+    this.adapter = adapter;
+  }
+  async onOpen() {
+    this.modalEl.addClass("accounting-sub-modal");
+    if (!import_obsidian24.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    const { contentEl } = this;
+    contentEl.empty();
+    bindEnterToBlur(contentEl);
+    contentEl.createEl("h2", { text: t("settings.currency.historyTitle") }).addClass("accounting-modal-title");
+    const list = contentEl.createDiv({ cls: "accounting-rate-history-list" });
+    let entries = [];
+    try {
+      entries = await this.adapter.readRateHistory();
+    } catch {
+    }
+    if (entries.length === 0) {
+      list.createDiv({ text: t("settings.currency.historyEmpty"), cls: "accounting-rate-history-empty" });
+    } else {
+      for (const e of entries) {
+        const item = list.createDiv({ cls: "accounting-rate-history-item" });
+        const head = item.createDiv({ cls: "accounting-rate-history-head" });
+        head.createSpan({ text: new Date(e.ts).toLocaleString(), cls: "accounting-rate-history-time" });
+        head.createSpan({ text: t(SOURCE_KEYS[e.source] ?? SOURCE_KEYS.manual), cls: "accounting-rate-history-src" });
+        for (const ch of e.changes) {
+          const row = item.createDiv({ cls: "accounting-rate-history-change" });
+          row.createSpan({ text: ch.currency, cls: "accounting-rate-history-cur" });
+          row.createSpan({ text: changeText(ch), cls: "accounting-rate-history-delta" });
+        }
+      }
+    }
+    const closeWrap = contentEl.createDiv({ cls: "accounting-modal-close" });
+    const closeBtn = closeWrap.createEl("button", { text: t("common.close"), cls: "accounting-btn-secondary" });
+    closeBtn.onclick = () => this.close();
+  }
+};
+
+// src/settings.ts
 var FEEDBACK_EMAIL = "honeyledger@163.com";
 function kindOfLabel(type) {
   if (type === "person") return t("accountKind.dynamic");
   return type === "credit" || type === "loan" ? t("accountKind.liability") : t("accountKind.asset");
 }
+var TABS = [
+  { key: "ledger", labelKey: "settings.tab.general" },
+  { key: "recurring", labelKey: "settings.tab.recurring" },
+  { key: "category", labelKey: "settings.tab.category" },
+  { key: "currency", labelKey: "settings.tab.currency" },
+  { key: "about", labelKey: "settings.tab.about" }
+];
 var AccountingSettings = class {
   constructor(app, plugin, adapter) {
     this.app = app;
@@ -13245,6 +14018,9 @@ var AccountingSettings = class {
   activeTab = "ledger";
   /** renderInto 内 setActiveTab 闭包的句柄，供 switchTab（移动端轻扫）复用同一套切 tab 逻辑。 */
   applyActiveTab;
+  /** panels 容器（renderInto 创建，切 tab 只切显隐不重建）：切 tab 后对它播方向性滑入动画
+   *  （playViewEnter，与账户/报表页同款）。renderInto 重开时重新赋值，旧引用随 empty() 失效。 */
+  panelsEl = null;
   /** 各 panel 的就地刷新闭包（renderInto 时按 panel 注册）。
    *  切账本时不再整页重开 Modal：调 refreshAllPanels() 让各 panel 用最新 dataSubdir（currentAdapter 实时读）
    *  就地重新加载，保留 DOM 骨架、避免列表空窗闪屏。 */
@@ -13273,6 +14049,7 @@ var AccountingSettings = class {
       tabsHost.insertBefore(tabsEl, containerEl);
     }
     const panelsEl = containerEl.createDiv("accounting-settings-panels");
+    this.panelsEl = panelsEl;
     const setActiveTab = (tab) => {
       this.activeTab = tab;
       tabsEl.querySelectorAll(".accounting-settings-tab").forEach((btn) => {
@@ -13286,17 +14063,16 @@ var AccountingSettings = class {
       });
     };
     this.applyActiveTab = setActiveTab;
-    const TABS = [
-      { key: "ledger", labelKey: "settings.tab.general" },
-      { key: "recurring", labelKey: "settings.tab.recurring" },
-      { key: "category", labelKey: "settings.tab.category" },
-      { key: "currency", labelKey: "settings.tab.currency" },
-      { key: "about", labelKey: "settings.tab.about" }
-    ];
     for (const { key, labelKey } of TABS) {
       const tabBtn = tabsEl.createEl("button", { text: t(labelKey), cls: "accounting-settings-tab" });
       tabBtn.setAttribute("data-tab", key);
-      tabBtn.onclick = () => setActiveTab(key);
+      tabBtn.onclick = () => {
+        const to = TABS.findIndex((o) => o.key === key);
+        const from = TABS.findIndex((o) => o.key === this.activeTab);
+        const changed = to !== from;
+        setActiveTab(key);
+        if (changed && this.panelsEl) playViewEnter(this.panelsEl, clickDir(to, from));
+      };
     }
     const generalPanel = this.createPanel(panelsEl, "ledger");
     this.renderGeneralSettings(generalPanel);
@@ -13320,17 +14096,14 @@ var AccountingSettings = class {
     this.activeTab = "recurring";
     this.plugin.navCtx(this.currentAdapter()).openSettings();
   }
-  /** 移动端左右轻扫按方向（+1 下一个 / -1 上一个）切设置 tab：在 tab 栏顺序内夹界、不循环。
-   *  复用 renderInto 内的 setActiveTab 闭包（= this.applyActiveTab），仅切显隐、不重渲染 panel。 */
+  /** 移动端左右轻扫按方向（+1 下一个 / -1 上一个）切设置 tab：在 tab 栏顺序（模块级 TABS）内
+   *  夹界、不循环。复用 renderInto 内的 setActiveTab 闭包（= this.applyActiveTab），仅切显隐、
+   *  不重渲染 panel；切完对 panels 容器播方向性滑入（+1 → 'right'，与账户/报表页轻扫同语义）。 */
   switchTab(dir) {
-    const order = ["ledger", "recurring", "category", "currency", "about"];
-    const idx = order.indexOf(this.activeTab);
-    if (idx < 0) return;
-    const next = idx + dir;
-    if (next < 0 || next >= order.length) return;
-    const nextTab = order[next];
-    if (!nextTab || nextTab === this.activeTab) return;
+    const nextTab = stepKey(TABS.map((o) => o.key), this.activeTab, dir);
+    if (!nextTab) return;
     this.applyActiveTab?.(nextTab);
+    if (this.panelsEl) playViewEnter(this.panelsEl, dir === 1 ? "right" : "left");
   }
   /** 切账本就地刷新：遍历各 panel 的 refresh 闭包（currentAdapter 实时读最新 dataSubdir），
    *  不重建 DOM 骨架、不重开 Modal——避免账本列表整页消失再重绘的闪屏。
@@ -13369,11 +14142,12 @@ var AccountingSettings = class {
       try {
         await this.plugin.saveSettings();
       } catch (e) {
-        new import_obsidian23.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
       }
       this.plugin.navCtx(this.currentAdapter()).openSettings();
     };
     const row = bodyEl.createDiv("accounting-settings-row accounting-startup-toggle");
+    row.createEl("span", { text: t("settings.startup.toggleLabel"), cls: "accounting-currency-online-label accounting-startup-toggle-label" });
     const cb = row.createEl("input", { cls: "accounting-checkbox" });
     cb.type = "checkbox";
     cb.checked = !!this.plugin.settings.autoOpenOnStartup;
@@ -13381,13 +14155,13 @@ var AccountingSettings = class {
       this.plugin.settings.autoOpenOnStartup = cb.checked;
       try {
         await this.plugin.saveSettings();
-        new import_obsidian23.Notice(cb.checked ? t("settings.startup.on") : t("settings.startup.off"));
+        new import_obsidian25.Notice(cb.checked ? t("settings.startup.on") : t("settings.startup.off"));
       } catch (e) {
-        new import_obsidian23.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
       }
     };
-    row.createEl("span", { text: t("settings.startup.toggleLabel"), cls: "accounting-currency-online-label accounting-startup-toggle-label" });
-    const resetBtn = row.createEl("button", {
+    const resetActions = bodyEl.createDiv("accounting-ledger-card-actions accounting-general-actions");
+    const resetBtn = resetActions.createEl("button", {
       text: t("settings.startup.rerunOnboarding"),
       cls: "accounting-btn accounting-btn-secondary accounting-reset-onboarding"
     });
@@ -13431,9 +14205,9 @@ var AccountingSettings = class {
     diagExportBtn.onclick = async () => {
       try {
         const path = await exportPluginLog();
-        new import_obsidian23.Notice(`${t("diaglog.exportDone")}: ${path}`);
+        new import_obsidian25.Notice(`${t("diaglog.exportDone")}: ${path}`);
       } catch {
-        new import_obsidian23.Notice(t("diaglog.exportFail"));
+        new import_obsidian25.Notice(t("diaglog.exportFail"));
       }
     };
   }
@@ -13484,11 +14258,11 @@ var AccountingSettings = class {
                 } else {
                   this.plugin.settings.dataSubdir = name;
                   await this.plugin.saveSettings();
-                  new import_obsidian23.Notice(t("settings.ledger.switchedNotice", { alias }));
+                  new import_obsidian25.Notice(t("settings.ledger.switchedNotice", { alias }));
                   void refreshLedgerList();
                 }
               } catch (error) {
-                new import_obsidian23.Notice(t("settings.ledger.switchFailed", { msg: formatError(error) }));
+                new import_obsidian25.Notice(t("settings.ledger.switchFailed", { msg: formatError(error) }));
               }
             };
           }
@@ -13525,14 +14299,14 @@ var AccountingSettings = class {
         } else {
           this.plugin.settings.dataSubdir = name;
           await this.plugin.saveSettings();
-          new import_obsidian23.Notice(t("settings.ledger.createdSwitchedNotice", { alias: alias || ObsidianDataAdapter.formatLedgerName(name) }));
+          new import_obsidian25.Notice(t("settings.ledger.createdSwitchedNotice", { alias: alias || ObsidianDataAdapter.formatLedgerName(name) }));
           await refreshLedgerList();
         }
       });
     };
     refreshLedgerBtn.onclick = async () => {
       await refreshLedgerList();
-      new import_obsidian23.Notice(t("settings.ledger.refreshedNotice"));
+      new import_obsidian25.Notice(t("settings.ledger.refreshedNotice"));
     };
     this.refreshers.push(refreshLedgerList);
     void refreshLedgerList();
@@ -13552,9 +14326,9 @@ var AccountingSettings = class {
     createBackupBtn.onclick = async () => {
       try {
         const backupPath = await this.currentAdapter().backup("manual");
-        new import_obsidian23.Notice(t("settings.backup.createdNotice", { path: backupPath }));
+        new import_obsidian25.Notice(t("settings.backup.createdNotice", { path: backupPath }));
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.backup.createFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.backup.createFailed", { msg: formatError(error) }));
       }
     };
     listBackupBtn.onclick = () => {
@@ -13595,9 +14369,9 @@ var AccountingSettings = class {
       const persist2 = async (next) => {
         try {
           await adapter.writeBackupConfig(next);
-          new import_obsidian23.Notice(t("settings.backup.configSaved"));
+          new import_obsidian25.Notice(t("settings.backup.configSaved"));
         } catch (e) {
-          new import_obsidian23.Notice(t("settings.backup.configSaveFailed", { msg: formatError(e) }));
+          new import_obsidian25.Notice(t("settings.backup.configSaveFailed", { msg: formatError(e) }));
         }
       };
       enableCb.onchange = () => void persist2({ ...cfg, backupEnabled: enableCb.checked });
@@ -13647,25 +14421,25 @@ var AccountingSettings = class {
         try {
           const immediate = rebaseRateTable(rates, oldBase, cur, {}, nowISO());
           await adapter.writeBaseCurrency(cur);
-          await adapter.writeRates(immediate);
-          new import_obsidian23.Notice(t("settings.currency.baseSetRefreshing", { cur }));
+          await adapter.writeRates(immediate, "rebase");
+          new import_obsidian25.Notice(t("settings.currency.baseSetRefreshing", { cur }));
           await refresh();
           void (async () => {
             try {
               const url = `https://api.frankfurter.app/latest?from=${cur.toUpperCase()}`;
-              const resp = await (0, import_obsidian23.requestUrl)({ url, method: "GET" });
+              const resp = await (0, import_obsidian25.requestUrl)({ url, method: "GET" });
               const fetched = parseRateResponse(resp.json, cur, nowISO());
               if (!fetched) return;
-              await adapter.writeRates(rebaseRateTable(rates, oldBase, cur, fetched, nowISO()));
+              await adapter.writeRates(rebaseRateTable(rates, oldBase, cur, fetched, nowISO()), "rebase");
               const cfg = await adapter.readRateConfig().catch(() => ({}));
               await adapter.writeRateConfig({ ...cfg, lastSuccess: nowISO() });
-              new import_obsidian23.Notice(t("settings.currency.baseRefreshed", { cur }));
+              new import_obsidian25.Notice(t("settings.currency.baseRefreshed", { cur }));
               await refresh();
             } catch {
             }
           })();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.currency.setFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.currency.setFailed", { msg: formatError(error) }));
         }
       }
     });
@@ -13679,6 +14453,7 @@ var AccountingSettings = class {
       dirty = d;
       saveBtn.setText(d ? t("settings.currency.saveRates") : t("settings.currency.saved"));
       saveBtn.disabled = !d;
+      saveBtn.style.display = d ? "" : "none";
       cancelBtn.style.display = d ? "" : "none";
     };
     const renderList = () => {
@@ -13724,7 +14499,7 @@ var AccountingSettings = class {
       }
     };
     renderList();
-    const actions = bodyEl.createDiv({ cls: "accounting-ledger-card-actions" });
+    const actions = bodyEl.createDiv({ cls: "accounting-ledger-card-actions accounting-currency-actions" });
     let addHolder = null;
     let addPicker = null;
     const closeAddPicker = () => {
@@ -13765,35 +14540,36 @@ var AccountingSettings = class {
       closeAddPicker();
       void refresh();
     };
+    setDirty(false);
     saveBtn.onclick = async () => {
       const { invalid, duplicates, missingRate, emptyRows, baseRows } = validateRateRows(rows, baseCurrency, usedSet);
       if (emptyRows > 0) {
-        new import_obsidian23.Notice(t("settings.currency.errEmptyRows", { n: emptyRows }), 5e3);
+        new import_obsidian25.Notice(t("settings.currency.errEmptyRows", { n: emptyRows }), 5e3);
         return;
       }
       if (invalid.length > 0) {
-        new import_obsidian23.Notice(t("settings.currency.errInvalid", { list: invalid.join(", ") }), 5e3);
+        new import_obsidian25.Notice(t("settings.currency.errInvalid", { list: invalid.join(", ") }), 5e3);
         return;
       }
       if (baseRows.length > 0) {
-        new import_obsidian23.Notice(t("settings.currency.errBaseRow", { base: baseCurrency }), 5e3);
+        new import_obsidian25.Notice(t("settings.currency.errBaseRow", { base: baseCurrency }), 5e3);
         return;
       }
       if (missingRate.length > 0) {
-        new import_obsidian23.Notice(t("settings.currency.errMissingRate", { list: missingRate.join(", ") }), 5e3);
+        new import_obsidian25.Notice(t("settings.currency.errMissingRate", { list: missingRate.join(", ") }), 5e3);
         return;
       }
       if (duplicates.length > 0) {
-        new import_obsidian23.Notice(t("settings.currency.errDuplicates", { list: duplicates.join(", ") }), 5e3);
+        new import_obsidian25.Notice(t("settings.currency.errDuplicates", { list: duplicates.join(", ") }), 5e3);
         return;
       }
       try {
         await adapter.writeRates(rateRowsToTable(rows, baseCurrency));
-        new import_obsidian23.Notice(t("settings.currency.savedNotice"));
+        new import_obsidian25.Notice(t("settings.currency.savedNotice"));
         setDirty(false);
         await refresh();
       } catch (error) {
-        new import_obsidian23.Notice(t("entry.saveFailed", { msg: formatError(error) }), 5e3);
+        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(error) }), 5e3);
       }
     };
     const onlineEl = bodyEl.createDiv({ cls: "accounting-currency-online" });
@@ -13803,40 +14579,67 @@ var AccountingSettings = class {
       const autoCb = btnRow.createEl("input", { cls: "accounting-checkbox" });
       autoCb.type = "checkbox";
       autoCb.checked = !!cfg.autoRefresh;
+      const refreshDays = normalizeRateRefreshDays(cfg.refreshDays);
+      btnRow.createEl("span", { text: t("settings.currency.autoRefreshLabel"), cls: "accounting-currency-online-label" });
+      const freq = btnRow.createDiv({ cls: "accounting-rate-freq" });
+      freq.createSpan({ text: t("settings.currency.freqEvery"), cls: "accounting-currency-online-label" });
+      const dec = freq.createEl("button", { text: "\u2212", cls: "accounting-rate-freq-btn", attr: { "aria-label": "-1" } });
+      const val = freq.createSpan({ text: String(refreshDays), cls: "accounting-rate-freq-val" });
+      const inc = freq.createEl("button", { text: "+", cls: "accounting-rate-freq-btn", attr: { "aria-label": "+1" } });
+      freq.createSpan({ text: t("settings.currency.freqUnit"), cls: "accounting-currency-online-label" });
+      const syncFreqDisabled = () => freq.toggleClass("accounting-rate-freq--disabled", !autoCb.checked);
+      const bumpFreq = async (delta) => {
+        const nextDays = Math.min(RATE_REFRESH_DAYS_MAX, Math.max(RATE_REFRESH_DAYS_MIN, refreshDays + delta));
+        if (nextDays === refreshDays) return;
+        val.setText(String(nextDays));
+        try {
+          await adapter.writeRateConfig({ ...cfg, refreshDays: nextDays });
+          cfg.refreshDays = nextDays;
+        } catch (e) {
+          new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+          val.setText(String(refreshDays));
+        }
+      };
+      dec.onclick = () => void bumpFreq(-1);
+      inc.onclick = () => void bumpFreq(1);
+      syncFreqDisabled();
       autoCb.onchange = async () => {
+        syncFreqDisabled();
         const next = { ...cfg, autoRefresh: autoCb.checked || void 0 };
         try {
           await adapter.writeRateConfig(next);
         } catch (e) {
-          new import_obsidian23.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+          new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
         }
       };
-      btnRow.createEl("span", { text: t("settings.currency.autoRefreshLabel"), cls: "accounting-currency-online-label" });
-      const btn = btnRow.createEl("button", { text: t("settings.currency.refreshBtn"), cls: "accounting-ledger-refresh" });
+      const onlineActions = btnRow.createDiv({ cls: "accounting-currency-online-actions" });
+      const histBtn = onlineActions.createEl("button", { text: t("settings.currency.historyBtn"), cls: "accounting-ledger-refresh" });
+      histBtn.onclick = () => new RateHistoryModal(this.app, adapter).open();
+      const btn = onlineActions.createEl("button", { text: t("settings.currency.refreshBtn"), cls: "accounting-ledger-refresh" });
       btn.onclick = async () => {
         btn.disabled = true;
         btn.setText(t("settings.currency.refreshing"));
         try {
           const url = `https://api.frankfurter.app/latest?from=${baseCurrency.toUpperCase()}`;
-          const resp = await (0, import_obsidian23.requestUrl)({ url, method: "GET" });
+          const resp = await (0, import_obsidian25.requestUrl)({ url, method: "GET" });
           const fetched = parseRateResponse(resp.json, baseCurrency, nowISO());
           if (!fetched) {
-            new import_obsidian23.Notice(t("settings.currency.parseFailed"));
+            new import_obsidian25.Notice(t("settings.currency.parseFailed"));
             return;
           }
           const currentVisible = rows.map((r) => r.currency.trim().toUpperCase()).filter((c) => c && c !== baseCurrency);
           const { merged, updated } = mergeRatesByVisible(rates, fetched, currentVisible);
           if (updated === 0) {
-            new import_obsidian23.Notice(t("settings.currency.noCaredCurrency"));
+            new import_obsidian25.Notice(t("settings.currency.noCaredCurrency"));
             return;
           }
-          await adapter.writeRates(merged);
+          await adapter.writeRates(merged, "online");
           const next = { ...cfg, lastSuccess: nowISO() };
           await adapter.writeRateConfig(next);
-          new import_obsidian23.Notice(t("settings.currency.refreshedN", { n: updated }));
+          new import_obsidian25.Notice(t("settings.currency.refreshedN", { n: updated }));
           await refresh();
         } catch (e) {
-          new import_obsidian23.Notice(t("settings.currency.refreshFailed", { msg: formatError(e) }));
+          new import_obsidian25.Notice(t("settings.currency.refreshFailed", { msg: formatError(e) }));
         } finally {
           btn.disabled = false;
           btn.setText(t("settings.currency.refreshBtn"));
@@ -13863,7 +14666,7 @@ var AccountingSettings = class {
         const folder = await adapter.createLedger(name, alias || void 0, baseCurrency);
         await onDone(folder, alias);
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.ledger.createFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.ledger.createFailed", { msg: formatError(error) }));
       }
     });
     modal.open();
@@ -13874,10 +14677,10 @@ var AccountingSettings = class {
     const modal = new RenameLedgerAliasModal(this.app, folder, currentAlias, async (alias) => {
       try {
         await adapter.writeLedgerAlias(folder, alias);
-        new import_obsidian23.Notice(t("settings.ledger.aliasUpdated", { alias: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
+        new import_obsidian25.Notice(t("settings.ledger.aliasUpdated", { alias: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
         await onDone();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.ledger.renameFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.ledger.renameFailed", { msg: formatError(error) }));
       }
     });
     modal.open();
@@ -13892,7 +14695,7 @@ var AccountingSettings = class {
         try {
           if (mode === "set") {
             await adapter.writeLedgerPasswordMetaAt(folder, await buildLedgerPasswordMeta(values.new));
-            new import_obsidian23.Notice(t("settings.password.toastSet"));
+            new import_obsidian25.Notice(t("settings.password.toastSet"));
           } else {
             const meta = await adapter.readLedgerPasswordMetaAt(folder);
             if (!meta) return t("settings.password.toastFailed", { msg: "" });
@@ -13901,10 +14704,10 @@ var AccountingSettings = class {
             }
             if (values.new.trim().length === 0) {
               await adapter.writeLedgerPasswordMetaAt(folder, null);
-              new import_obsidian23.Notice(t("settings.password.toastRemoved"));
+              new import_obsidian25.Notice(t("settings.password.toastRemoved"));
             } else {
               await adapter.writeLedgerPasswordMetaAt(folder, await buildLedgerPasswordMeta(values.new));
-              new import_obsidian23.Notice(t("settings.password.toastChanged"));
+              new import_obsidian25.Notice(t("settings.password.toastChanged"));
             }
           }
           await onDone();
@@ -13923,9 +14726,9 @@ var AccountingSettings = class {
     try {
       this.plugin.settings.onboardingCompleted = false;
       await this.plugin.saveSettings();
-      new import_obsidian23.Notice(t("settings.onboarding.resetDone"));
+      new import_obsidian25.Notice(t("settings.onboarding.resetDone"));
     } catch (error) {
-      new import_obsidian23.Notice(t("settings.onboarding.resetFailed", { msg: formatError(error) }));
+      new import_obsidian25.Notice(t("settings.onboarding.resetFailed", { msg: formatError(error) }));
     }
   }
   /** 删除账本：两步 confirm，递归删整目录 */
@@ -13935,10 +14738,10 @@ var AccountingSettings = class {
     const adapter = this.currentAdapter();
     try {
       await adapter.deleteLedger(folder);
-      new import_obsidian23.Notice(t("settings.ledger.deletedNotice", { alias }));
+      new import_obsidian25.Notice(t("settings.ledger.deletedNotice", { alias }));
       await onDone();
     } catch (error) {
-      new import_obsidian23.Notice(t("settings.ledger.deleteFailed", { msg: formatError(error) }));
+      new import_obsidian25.Notice(t("settings.ledger.deleteFailed", { msg: formatError(error) }));
     }
   }
   /** 显示备份列表弹窗 */
@@ -13957,7 +14760,7 @@ var AccountingSettings = class {
       });
       modal.open();
     } catch (error) {
-      new import_obsidian23.Notice(t("settings.backup.loadListFailed", { msg: formatError(error) }));
+      new import_obsidian25.Notice(t("settings.backup.loadListFailed", { msg: formatError(error) }));
     }
   }
   /** 处理恢复备份（两步确认；adapter.restoreBackup 内部自动创建 pre-restore 兜底） */
@@ -13966,9 +14769,9 @@ var AccountingSettings = class {
     if (!confirm(t("settings.backup.restoreConfirm2", { name: backupName }))) return;
     try {
       await adapter.restoreBackup(backupName);
-      new import_obsidian23.Notice(t("settings.backup.restoredNotice", { name: backupName }));
+      new import_obsidian25.Notice(t("settings.backup.restoredNotice", { name: backupName }));
     } catch (error) {
-      new import_obsidian23.Notice(t("settings.backup.restoreFailed", { msg: formatError(error) }));
+      new import_obsidian25.Notice(t("settings.backup.restoreFailed", { msg: formatError(error) }));
     }
   }
   /** 处理删除备份（单步确认） */
@@ -13976,10 +14779,10 @@ var AccountingSettings = class {
     if (!confirm(t("settings.backup.deleteConfirm", { name: backupName }))) return false;
     try {
       await adapter.deleteBackup(backupName);
-      new import_obsidian23.Notice(t("settings.backup.deletedNotice", { name: backupName }));
+      new import_obsidian25.Notice(t("settings.backup.deletedNotice", { name: backupName }));
       return true;
     } catch (error) {
-      new import_obsidian23.Notice(t("settings.backup.deleteFailed", { msg: formatError(error) }));
+      new import_obsidian25.Notice(t("settings.backup.deleteFailed", { msg: formatError(error) }));
       return false;
     }
   }
@@ -14036,7 +14839,7 @@ var AccountingSettings = class {
     };
     refreshBtn.onclick = async () => {
       await refreshRules();
-      new import_obsidian23.Notice(t("settings.recurring.refreshedNotice"));
+      new import_obsidian25.Notice(t("settings.recurring.refreshedNotice"));
     };
     this.refreshers.push(refreshRules);
     void refreshRules();
@@ -14054,12 +14857,12 @@ var AccountingSettings = class {
     if (!rule.active) {
       titleEl.createEl("span", { text: t("settings.recurring.paused"), cls: "accounting-ledger-badge accounting-ledger-badge-muted" });
     }
-    const detailEl = infoEl.createDiv("accounting-ledger-folder");
-    detailEl.createEl("span", { text: `${this.periodText(rule)} \xB7 ${formatMoney(rule.amount, rule.currency || "CNY")}` });
+    const periodEl = infoEl.createDiv("accounting-ledger-recurring-line");
+    periodEl.createEl("span", { text: `${this.periodText(rule)} \xB7 ${formatMoney(rule.amount, rule.currency || "CNY")}` });
     const accountInfo = await this.ruleAccountInfo(adapter, rule);
-    if (accountInfo) detailEl.createEl("span", { text: `\xB7 ${accountInfo}` });
+    if (accountInfo) periodEl.createEl("span", { text: `\xB7 ${accountInfo}` });
     if (rule.category) {
-      detailEl.createEl("span", { text: `\xB7 ${rule.category}` });
+      periodEl.createEl("span", { text: `\xB7 ${rule.category}` });
     }
     const bottomEl = infoEl.createDiv("accounting-ledger-next");
     if (rule.active) {
@@ -14067,13 +14870,18 @@ var AccountingSettings = class {
       if (next) {
         bottomEl.createEl("span", { text: t("settings.recurring.nextPeriodLabel") });
         bottomEl.createEl("span", { text: formatDateDisplay(formatDateOnly(next), getLocale()), cls: "accounting-ledger-next-date" });
+      } else if (validateRecurringRule(rule) === null) {
+        bottomEl.createEl("span", { text: t("settings.recurring.endedLabel") });
+        if (rule.endDate) {
+          bottomEl.createEl("span", { text: formatDateDisplay(rule.endDate, getLocale()), cls: "accounting-ledger-next-date" });
+        }
       }
     }
     const actionsEl = bottomEl.createDiv("accounting-ledger-actions");
     const viewBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-switch"
     });
-    (0, import_obsidian23.setIcon)(viewBtn, "eye");
+    (0, import_obsidian25.setIcon)(viewBtn, "eye");
     viewBtn.setAttribute("aria-label", t("settings.recurring.viewTxAria"));
     viewBtn.onclick = () => {
       openList(this.app, adapter, this.plugin.navCtx(adapter), void 0, void 0, rule.id, true);
@@ -14081,22 +14889,22 @@ var AccountingSettings = class {
     const toggleBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-switch"
     });
-    (0, import_obsidian23.setIcon)(toggleBtn, rule.active ? "pause" : "play");
+    (0, import_obsidian25.setIcon)(toggleBtn, rule.active ? "pause" : "play");
     toggleBtn.onclick = async () => {
       try {
         const rules = await adapter.readRecurringRules();
         const updated = rules.map((r) => r.id === rule.id ? { ...r, active: !r.active } : r);
         await adapter.writeRecurringRules(updated);
-        new import_obsidian23.Notice(rule.active ? t("settings.recurring.paused") : t("settings.recurring.enabledNotice"));
+        new import_obsidian25.Notice(rule.active ? t("settings.recurring.paused") : t("settings.recurring.enabledNotice"));
         void refreshRules();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.recurring.toggleFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.recurring.toggleFailed", { msg: formatError(error) }));
       }
     };
     const editBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-rename"
     });
-    (0, import_obsidian23.setIcon)(editBtn, "pencil");
+    (0, import_obsidian25.setIcon)(editBtn, "pencil");
     editBtn.onclick = () => {
       void openEntryRecurring(this.app, this.currentAdapter(), { editing: rule }, () => {
         this.showRecurring();
@@ -14105,16 +14913,16 @@ var AccountingSettings = class {
     const deleteBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-delete"
     });
-    (0, import_obsidian23.setIcon)(deleteBtn, "trash-2");
+    (0, import_obsidian25.setIcon)(deleteBtn, "trash-2");
     deleteBtn.onclick = async () => {
       if (!confirm(t("settings.recurring.deleteConfirm", { name: rule.name }))) return;
       try {
         const rules = await adapter.readRecurringRules();
         await adapter.writeRecurringRules(rules.filter((r) => r.id !== rule.id));
-        new import_obsidian23.Notice(t("settings.recurring.deletedNotice"));
+        new import_obsidian25.Notice(t("settings.recurring.deletedNotice"));
         void refreshRules();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.recurring.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.recurring.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -14264,16 +15072,16 @@ var AccountingSettings = class {
           new CreateCategoryModal(this.app, "accountTag", t("settings.accountTag.title"), t("settings.accountTag.placeholder"), async (name) => {
             try {
               await this.handleAddAccountTag(name);
-              new import_obsidian23.Notice(t("settings.accountTag.addedNotice", { name }));
+              new import_obsidian25.Notice(t("settings.accountTag.addedNotice", { name }));
               await refreshTags();
             } catch (error) {
-              new import_obsidian23.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
+              new import_obsidian25.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
             }
           }).open();
         };
         refreshBtn.onclick = async () => {
           await refreshTags();
-          new import_obsidian23.Notice(t("settings.category.refreshedNotice", { title: t("settings.accountTag.title") }));
+          new import_obsidian25.Notice(t("settings.category.refreshedNotice", { title: t("settings.accountTag.title") }));
         };
       } catch (error) {
         rootEl.empty();
@@ -14298,10 +15106,10 @@ var AccountingSettings = class {
       new RenameCategoryModal(this.app, pseudo, async (newName) => {
         try {
           const { retagged } = await this.handleRenameAccountTag(row.name, newName);
-          new import_obsidian23.Notice(retagged > 0 ? t("settings.accountTag.renamedNotice", { n: retagged }) : t("settings.category.renamedShort"));
+          new import_obsidian25.Notice(retagged > 0 ? t("settings.accountTag.renamedNotice", { n: retagged }) : t("settings.category.renamedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
         }
       }, t("settings.accountTag.renameTitle")).open();
     };
@@ -14310,7 +15118,7 @@ var AccountingSettings = class {
     mergeBtn.setAttribute("aria-label", t("settings.accountTag.mergeAria"));
     mergeBtn.onclick = () => {
       if (targets.length === 0) {
-        new import_obsidian23.Notice(t("settings.accountTag.mergeNoTargets"));
+        new import_obsidian25.Notice(t("settings.accountTag.mergeNoTargets"));
         return;
       }
       const pseudoTargets = targets.map((r) => ({ id: r.name, name: r.name, flow: "accountTag", ...r.hidden ? { active: false } : {} }));
@@ -14318,10 +15126,10 @@ var AccountingSettings = class {
       new MergeCategoryModal(this.app, pseudo, pseudoTargets, row.usage, async (toName) => {
         try {
           const { retagged } = await this.handleMergeAccountTag(row.name, toName);
-          new import_obsidian23.Notice(retagged > 0 ? t("settings.accountTag.mergedNotice", { n: retagged }) : t("settings.category.mergedShort"));
+          new import_obsidian25.Notice(retagged > 0 ? t("settings.accountTag.mergedNotice", { n: retagged }) : t("settings.category.mergedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
         }
       }, {
         title: t("settings.accountTag.mergeTitle"),
@@ -14338,7 +15146,7 @@ var AccountingSettings = class {
         await this.handleDeleteAccountTag(row);
         await refresh();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -14354,10 +15162,10 @@ var AccountingSettings = class {
     restoreBtn.onclick = async () => {
       try {
         await this.handleRestoreAccountTag(row);
-        new import_obsidian23.Notice(t("settings.category.restoredNotice", { name: row.name }));
+        new import_obsidian25.Notice(t("settings.category.restoredNotice", { name: row.name }));
         await refresh();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
       }
     };
     if (row.usage === 0 && row.id) {
@@ -14368,7 +15176,7 @@ var AccountingSettings = class {
           await this.handleDeleteAccountTag(row);
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
         }
       };
     }
@@ -14413,16 +15221,16 @@ var AccountingSettings = class {
       new CreateCategoryModal(this.app, flow, title, placeholder, async (name) => {
         try {
           await this.handleAddCategory(name, flow);
-          new import_obsidian23.Notice(t("settings.category.addedNotice", { name }));
+          new import_obsidian25.Notice(t("settings.category.addedNotice", { name }));
           await refreshCategories();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
         }
       }).open();
     };
     refreshBtn.onclick = async () => {
       await refreshCategories();
-      new import_obsidian23.Notice(t("settings.category.refreshedNotice", { title }));
+      new import_obsidian25.Notice(t("settings.category.refreshedNotice", { title }));
     };
   }
   /** 可见分类行：重命名 / 合并 / 删除（删除双态：被引用→隐藏，未引用→物理删） */
@@ -14437,10 +15245,10 @@ var AccountingSettings = class {
       new RenameCategoryModal(this.app, cat, async (newName) => {
         try {
           const { rewritten } = await this.handleRenameCategory(cat.id, newName);
-          new import_obsidian23.Notice(rewritten > 0 ? t("settings.category.renamedNotice", { n: rewritten }) : t("settings.category.renamedShort"));
+          new import_obsidian25.Notice(rewritten > 0 ? t("settings.category.renamedNotice", { n: rewritten }) : t("settings.category.renamedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
         }
       }).open();
     };
@@ -14449,16 +15257,16 @@ var AccountingSettings = class {
     mergeBtn.setAttribute("aria-label", t("settings.category.mergeAria"));
     mergeBtn.onclick = () => {
       if (targets.length === 0) {
-        new import_obsidian23.Notice(t("settings.category.mergeNoTargets"));
+        new import_obsidian25.Notice(t("settings.category.mergeNoTargets"));
         return;
       }
       new MergeCategoryModal(this.app, cat, targets, refCount, async (toId) => {
         try {
           const { rewritten } = await this.handleMergeCategory(cat.id, toId);
-          new import_obsidian23.Notice(rewritten > 0 ? t("settings.category.mergedNotice", { n: rewritten }) : t("settings.category.mergedShort"));
+          new import_obsidian25.Notice(rewritten > 0 ? t("settings.category.mergedNotice", { n: rewritten }) : t("settings.category.mergedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
         }
       }).open();
     };
@@ -14469,7 +15277,7 @@ var AccountingSettings = class {
         await this.handleDeleteCategory(cat, refCount);
         await refresh();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -14483,10 +15291,10 @@ var AccountingSettings = class {
     restoreBtn.onclick = async () => {
       try {
         await this.handleRestoreCategory(cat);
-        new import_obsidian23.Notice(t("settings.category.restoredNotice", { name: cat.name }));
+        new import_obsidian25.Notice(t("settings.category.restoredNotice", { name: cat.name }));
         await refresh();
       } catch (error) {
-        new import_obsidian23.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
       }
     };
     if (refCount === 0) {
@@ -14497,7 +15305,7 @@ var AccountingSettings = class {
           await this.handleDeleteCategory(cat, 0);
           await refresh();
         } catch (error) {
-          new import_obsidian23.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+          new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
         }
       };
     }
@@ -14541,12 +15349,12 @@ var AccountingSettings = class {
       if (!confirm(t("settings.category.deleteConfirmUsed", { name: cat.name, n: refCount }))) return;
       const next = categories.map((c) => c.id === cat.id ? { ...c, active: false } : c);
       await adapter.writeMeta({ accounts, categories: next });
-      new import_obsidian23.Notice(t("settings.category.hiddenNotice", { name: cat.name }));
+      new import_obsidian25.Notice(t("settings.category.hiddenNotice", { name: cat.name }));
     } else {
       if (!confirm(t("settings.category.purgeConfirm", { name: cat.name }))) return;
       const next = categories.filter((c) => c.id !== cat.id);
       await adapter.writeMeta({ accounts, categories: next });
-      new import_obsidian23.Notice(t("settings.category.deletedNotice", { name: cat.name }));
+      new import_obsidian25.Notice(t("settings.category.deletedNotice", { name: cat.name }));
     }
   }
   /** 恢复隐藏分类：active 置为可见。 */
@@ -14594,7 +15402,7 @@ var AccountingSettings = class {
     const plan = planDeleteAccountTag({ accounts, categories, targets, from: row.name, now: nowISO() });
     await adapter.writeMeta({ accounts: plan.accounts, categories: plan.categories });
     if (plan.targets) await adapter.writeAccountTargets(plan.targets);
-    new import_obsidian23.Notice(row.usage > 0 ? t("settings.accountTag.deletedUsedNotice", { name: row.name, n: plan.retagged }) : t("settings.category.deletedNotice", { name: row.name }));
+    new import_obsidian25.Notice(row.usage > 0 ? t("settings.accountTag.deletedUsedNotice", { name: row.name, n: plan.retagged }) : t("settings.category.deletedNotice", { name: row.name }));
   }
   /** 恢复隐藏标签：active 置为可见（隐藏行必有托管条目）。 */
   async handleRestoreAccountTag(row) {
@@ -14669,7 +15477,7 @@ var AccountingSettings = class {
         if (withBackup) await this.saveAccountTypeDraft(next);
         else await this.currentAdapter().writeAccountTypeSettings(next);
       } catch (error) {
-        new import_obsidian23.Notice(t("entry.saveFailed", { msg: formatError(error) }));
+        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(error) }));
       }
     };
     const renderTypesBody = () => {
@@ -14908,7 +15716,7 @@ var AccountingSettings = class {
     });
   }
 };
-var CreateLedgerModal = class extends import_obsidian23.Modal {
+var CreateLedgerModal = class extends InstantCloseModal {
   constructor(app, existing, onSubmit) {
     super(app);
     this.existing = existing;
@@ -14916,7 +15724,7 @@ var CreateLedgerModal = class extends import_obsidian23.Modal {
   }
   onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     renderCreateLedgerForm(this.contentEl, this.existing, {
       onSubmit: async (name, alias, baseCurrency) => {
         try {
@@ -14933,7 +15741,7 @@ var CreateLedgerModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var RenameLedgerAliasModal = class extends import_obsidian23.Modal {
+var RenameLedgerAliasModal = class extends InstantCloseModal {
   constructor(app, folder, currentAlias, onSubmit) {
     super(app);
     this.folder = folder;
@@ -14945,7 +15753,7 @@ var RenameLedgerAliasModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.ledger.renameAliasTitle") });
     this.input = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -14966,7 +15774,7 @@ var RenameLedgerAliasModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var BackupModal = class extends import_obsidian23.Modal {
+var BackupModal = class extends InstantCloseModal {
   constructor(app, backups, onAction) {
     super(app);
     this.backups = backups;
@@ -14974,7 +15782,7 @@ var BackupModal = class extends import_obsidian23.Modal {
   }
   onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     this.render();
   }
   onClose() {
@@ -15019,7 +15827,7 @@ var BackupModal = class extends import_obsidian23.Modal {
     closeBtn.onclick = () => this.close();
   }
 };
-var CreateCategoryModal = class extends import_obsidian23.Modal {
+var CreateCategoryModal = class extends InstantCloseModal {
   constructor(app, flow, flowTitle, placeholder, onSubmit) {
     super(app);
     this.flow = flow;
@@ -15033,7 +15841,7 @@ var CreateCategoryModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.category.createTitle", { title: this.flowTitle }) });
     this.nameInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -15058,7 +15866,7 @@ var CreateCategoryModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var RenameCategoryModal = class extends import_obsidian23.Modal {
+var RenameCategoryModal = class extends InstantCloseModal {
   constructor(app, cat, onSubmit, title) {
     super(app);
     this.cat = cat;
@@ -15070,7 +15878,7 @@ var RenameCategoryModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: this.title ?? t("settings.category.renameTitle") });
     this.input = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -15097,7 +15905,7 @@ var RenameCategoryModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var MergeCategoryModal = class extends import_obsidian23.Modal {
+var MergeCategoryModal = class extends InstantCloseModal {
   constructor(app, from, targets, refCount, onSubmit, opts) {
     super(app);
     this.from = from;
@@ -15112,7 +15920,7 @@ var MergeCategoryModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.createEl("h2", { text: this.opts?.title ?? t("settings.category.mergeTitle") });
     contentEl.createEl("div", {
       text: this.opts?.intro ?? t("settings.category.mergeIntro", { name: this.from.name }),
@@ -15149,7 +15957,7 @@ var MergeCategoryModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var RegroupTypeModal = class extends import_obsidian23.Modal {
+var RegroupTypeModal = class extends InstantCloseModal {
   constructor(app, typeLabel, currentGroupId, groups, onSubmit) {
     super(app);
     this.typeLabel = typeLabel;
@@ -15161,7 +15969,7 @@ var RegroupTypeModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.createEl("h2", { text: t("settings.accountType.regroupTitle") });
     contentEl.createEl("div", { text: t("settings.accountType.regroupIntro", { label: this.typeLabel }), cls: "accounting-ledger-folder" });
     const list = contentEl.createDiv("accounting-backup-list");
@@ -15188,7 +15996,7 @@ var RegroupTypeModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var CreateAccountTypeModal = class extends import_obsidian23.Modal {
+var CreateAccountTypeModal = class extends InstantCloseModal {
   constructor(app, groups, onSubmit) {
     super(app);
     this.groups = groups;
@@ -15202,7 +16010,7 @@ var CreateAccountTypeModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.accountTypes.createTitle") });
     this.labelInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -15233,7 +16041,7 @@ var CreateAccountTypeModal = class extends import_obsidian23.Modal {
     this.contentEl.empty();
   }
 };
-var CreateAccountTypeGroupModal = class extends import_obsidian23.Modal {
+var CreateAccountTypeGroupModal = class extends InstantCloseModal {
   constructor(app, onSubmit) {
     super(app);
     this.onSubmit = onSubmit;
@@ -15244,7 +16052,7 @@ var CreateAccountTypeGroupModal = class extends import_obsidian23.Modal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian23.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.accountType.createTitle") });
     this.nameInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -15276,11 +16084,11 @@ var DEFAULT_SETTINGS = {
   autoOpenOnStartup: true,
   onboardingCompleted: false,
   locale: defaultLocale,
-  accountGroupingMode: DEFAULT_ACCOUNT_GROUPING_MODE,
-  accountPlanGroupingMode: DEFAULT_PLAN_GROUPING_MODE,
+  accountGroupingMode: {},
+  accountPlanGroupingMode: {},
   hideInAppSettings: false
 };
-var AccountingPlugin = class extends import_obsidian24.Plugin {
+var AccountingPlugin = class extends import_obsidian26.Plugin {
   settingsTab;
   /** 引导期间的背景设置页（应用主界面）；引导完成后按需刷新/关闭，避免双 Modal 堆叠。 */
   onboardingBackdrop = null;
@@ -15301,6 +16109,11 @@ var AccountingPlugin = class extends import_obsidian24.Plugin {
       callback: () => this.openEntryFresh()
     });
     this.addRibbonIcon("coins", t("cmd.open"), () => this.openEntryFresh());
+    this.registerObsidianProtocolHandler("honey-ledger-entry", () => {
+      const go = () => void this.openEntryFresh();
+      if (this.app.workspace.layoutReady) go();
+      else this.app.workspace.onLayoutReady(go);
+    });
     this.app.workspace.onLayoutReady(() => {
       void (async () => {
         try {
@@ -15391,11 +16204,11 @@ var AccountingPlugin = class extends import_obsidian24.Plugin {
       const { migrated, failed } = await adapter.migrateLedgerDirs();
       if (migrated.length === 0 && failed.length === 0) return;
       if (migrated.length > 0) {
-        new import_obsidian24.Notice(t("notice.migratedN", { n: migrated.length }));
-        new import_obsidian24.Notice(t("notice.migratedDesktopHint"), 1e4);
+        new import_obsidian26.Notice(t("notice.migratedN", { n: migrated.length }));
+        new import_obsidian26.Notice(t("notice.migratedDesktopHint"), 1e4);
       }
       if (failed.length > 0) {
-        new import_obsidian24.Notice(t("notice.migrateFailed", { n: failed.length, list: failed.join(", ") }));
+        new import_obsidian26.Notice(t("notice.migrateFailed", { n: failed.length, list: failed.join(", ") }));
       }
     } catch (error) {
       console.error("\u81EA\u52A8\u8FC1\u79FB\u8D26\u672C\u5931\u8D25:", error);
@@ -15415,7 +16228,7 @@ var AccountingPlugin = class extends import_obsidian24.Plugin {
     this.settings.dataSubdir = target;
     await this.saveSettings();
     this.settingsTab = new AccountingSettings(this.app, this, new ObsidianDataAdapter(this.app.vault, this.settings.dataSubdir, this));
-    new import_obsidian24.Notice(t("notice.selfHealed", { alias }));
+    new import_obsidian26.Notice(t("notice.selfHealed", { alias }));
   }
   /** 导航上下文：三个目标的打开回调，注入到各 Modal 使其底部导航条可用。public 供设置页「查看」跳转复用。 */
   navCtx(adapter) {
@@ -15472,22 +16285,20 @@ var AccountingPlugin = class extends import_obsidian24.Plugin {
       pluginLogger.warn("backup", "\u81EA\u52A8\u5907\u4EFD\u5931\u8D25", { err: String(e) });
     }
   }
-  /** 自动刷新汇率：若 autoRefresh 开启且当天未成功刷新，则后台刷新（静默，失败不提示） */
+  /** 自动刷新汇率：autoRefresh 开启且距上次成功刷新已过设定间隔（默认 7 天）时后台刷新（静默，失败不提示） */
   async tryAutoRefreshRates(adapter) {
     try {
       const cfg = await adapter.readRateConfig();
-      if (!cfg.autoRefresh) return;
-      const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-      if (cfg.lastSuccess?.slice(0, 10) === today) return;
+      if (!isRateRefreshDue(cfg, Date.now())) return;
       const baseCurrency = await adapter.readBaseCurrency();
       const url = `https://api.frankfurter.app/latest?from=${baseCurrency.toUpperCase()}`;
-      const resp = await (0, import_obsidian24.requestUrl)({ url, method: "GET" });
+      const resp = await (0, import_obsidian26.requestUrl)({ url, method: "GET" });
       const fetched = parseRateResponse(resp.json, baseCurrency, nowISO());
       if (!fetched) return;
       const rates = await adapter.readRates();
       const { merged, updated } = mergeRatesByVisible(rates, fetched, Object.keys(rates));
       if (updated === 0) return;
-      await adapter.writeRates(merged);
+      await adapter.writeRates(merged, "online");
       await adapter.writeRateConfig({ ...cfg, lastSuccess: nowISO() });
       pluginLogger.info("rates", `\u81EA\u52A8\u5237\u65B0\u6C47\u7387\uFF1A\u5DF2\u66F4\u65B0 ${updated} \u4E2A\u5E01\u79CD`);
     } catch (e) {
@@ -15648,14 +16459,14 @@ var AccountingPlugin = class extends import_obsidian24.Plugin {
     this.settings.dataSubdir = ObsidianDataAdapter.formatLedgerName(this.settings.dataSubdir || "");
     this.settings.locale = resolveLocale(this.settings.locale);
     setLocale(this.settings.locale);
-    this.settings.accountGroupingMode = resolveAccountGroupingMode(this.settings.accountGroupingMode);
-    initAccountGroupingMode(this.settings.accountGroupingMode, async (m) => {
-      this.settings.accountGroupingMode = m;
+    this.settings.accountGroupingMode = resolveAccountGroupingMap(this.settings.accountGroupingMode, this.settings.dataSubdir);
+    initAccountGroupingMode(() => this.settings.dataSubdir, this.settings.accountGroupingMode, async (ledger, m) => {
+      this.settings.accountGroupingMode = { ...this.settings.accountGroupingMode, [ledger]: m };
       await this.saveSettings();
     });
-    this.settings.accountPlanGroupingMode = resolvePlanGrouping(this.settings.accountPlanGroupingMode);
-    initPlanGrouping(this.settings.accountPlanGroupingMode, async (m) => {
-      this.settings.accountPlanGroupingMode = m;
+    this.settings.accountPlanGroupingMode = resolvePlanGroupingMap(this.settings.accountPlanGroupingMode, this.settings.dataSubdir);
+    initPlanGrouping(() => this.settings.dataSubdir, this.settings.accountPlanGroupingMode, async (ledger, m) => {
+      this.settings.accountPlanGroupingMode = { ...this.settings.accountPlanGroupingMode, [ledger]: m };
       await this.saveSettings();
     });
     setInAppSettingsHidden(this.settings.hideInAppSettings);

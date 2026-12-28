@@ -1,7 +1,19 @@
 /* 桌面端（Obsidian 桌面）记账面板统一宽度：全屏页 / 详情抽屉 / 居中子弹窗都引用此变量，
-   调整桌面端面板宽度只改这一处。移动端不受影响（铺满视口）。 */
-:root {
+   调整桌面端面板宽度只改这一处。移动端不受影响（铺满视口）。
+   ⚠ 必须同时挂 body：Obsidian 主题变量（--interactive-accent/--text-muted 等）定义在 body
+   （.theme-dark/.theme-light）上而非 html——token 值里 var() 引用它们时，:root 处解析不到
+   会整值作废（2026-12-18 图标调色三轮「无效」的真根因，红色字面量诊断才定位）。 */
+:root, body {
   --accounting-panel-width: 50vh;
+  /* ❖ 组合账户指示符：黑色（2026-12-18 用户裁定；用 text-normal 而非字面 #000——暗色主题下
+     自动取正文色，字面纯黑在暗底会看不见） */
+  --accounting-merged-icon-color: var(--text-normal);
+  /* ◆ 父账户指示符：灰色（同上裁定）。调色只改这三处。 */
+  --accounting-parent-icon-color: var(--text-muted);
+  /* ◈ 子账户指示符：黑色（2026-12-18 用户裁定；text-normal 暗色主题自适应） */
+  --accounting-child-icon-color: var(--text-normal);
+  /* ◇ 独立账户指示符：黑色（同上裁定）。调色只改这四处。 */
+  --accounting-regular-icon-color: var(--text-normal);
 }
 
 /* ============================================================================
@@ -64,8 +76,9 @@
   box-shadow: var(--ac-focus-ring);
 }
 
-/* 记一笔表单：flex 列布局（类型 tab 固定顶部 → 字段区内部滚动 → 错误条 → 底部常驻 dock）。
-   contentEl 自身不滚动（overflow:hidden），唯一滚动区是 .accounting-entry-fields。 */
+/* 记一笔表单：flex 列布局（类型 tab 固定顶部 → 字段区三段：top 金额/账户固定 → scroll 分类宫格唯一
+   滚动区 → bottom 备注/时间固定 → 错误条 → 底部常驻 dock）。
+   contentEl 自身不滚动（overflow:hidden），唯一滚动发生在分类宫格块内部（.accounting-entry-cat-grid）。 */
 .accounting-entry-modal {
   display: flex;
   flex-direction: column;
@@ -189,7 +202,9 @@
      替代旧绿底卡片——进一步轻化，让底部主导航成为唯一强焦点。 */
   display: flex;
   border-bottom: 1px solid var(--background-modifier-border);
-  margin-bottom: 20px;
+  /* 与下方金额框间距 = 此 margin 6 + 字段容器 padding-top 2 = 8px（2026-12-19 用户裁定收紧，
+     原 14+2=16px 嫌空旷）；金额行自身行距仍走 .accounting-entry-row 统一 margin-bottom */
+  margin-bottom: 6px;
 }
 
 /* 记账页类型 tab 选中态按类型语义色着色（文字 + 下划线，与类型徽章同色系）；
@@ -223,26 +238,183 @@
 .accounting-entry-fields {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   margin: 0 auto;
   padding: 2px 0;
   width: 100%;
 }
 
+/* 三段布局：top（金额/账户）与 bottom（备注/时间/周期卡片）固定，scroll 区只承载分类行——
+   唯一滚动发生在分类宫格块内部（块 overflow-y:auto，见 .accounting-entry-cat-grid），
+   「分类」标签与上下区块不随滚动移动。
+   max-height + overflow-y 兜底：固定区内容超高时（如借贷带结清）内部自滚，不裁切——
+   正常高度（远低于 45%）无滚动条、行为不变。 */
+.accounting-entry-fields-top,
+.accounting-entry-fields-bottom {
+  flex: 0 0 auto;
+  max-height: 45%;
+  overflow-y: auto;
+}
+
+/* 转账/借贷（无分类宫格）：不渲染空 scroll 区，top 升格为占满剩余高度的滚动容器
+   （双类压过 max-height:45%），字段排全、bottom（备注/时间）仍贴计算器顶 */
+.accounting-entry-fields-top.accounting-entry-fields-top-fill {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* 分类行撑满 scroll 区剩余高度（scroll 区自身不滚）。
+   无上下 padding：分类块与上（账户）/下（备注）的间隔走各行统一的 margin-bottom 6px，
+   与金额→账户等行距完全一致 */
+.accounting-entry-fields-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 分类行随 scroll 区撑满剩余高度（宫格块内滚）；上下间隔与其他行同为统一 6px 行距。
+   双类选择器（0,2,0）：压过后面同名权重的 .accounting-entry-row { align-items: center }
+   ——单类同权重被后者覆盖会让宫格块在剩余空间里垂直居中、上下各留大片空白 */
+.accounting-entry-row.accounting-entry-cat-row {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: stretch;
+}
+
+/* 周期账编辑卡片：开启「重复」后展开的独立卡片（accent 左边线 + 淡底 + 圆角），与主表单区隔；
+   底部 padding 吸收行自带的 margin-bottom。内联锁定模式（entryModal）与规则弹窗（recurringEditModal）共用。 */
+.accounting-entry-recurring-card {
+  border: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--interactive-accent);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  padding: 10px 10px 2px;
+  margin-bottom: 6px;
+}
+
+/* 周期账规则弹窗：内容区挂 accounting-entry-modal 复用输入控件作用域样式（高度/边框/宽度——
+   dateField 容器自身无尺寸、全靠它撑起输入框）；此处仅覆盖弹窗布局差异：
+   内边距收窄（弹窗尺度，非全屏页 40px）、高度自适应内容并设上限、标题收敛到 app 尺度。 */
+.accounting-entry-modal.accounting-entry-recurring-modal {
+  padding: 16px 16px 14px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.accounting-entry-modal.accounting-entry-recurring-modal h2 {
+  margin: 0 0 12px;
+  font-size: var(--font-ui-large);
+  line-height: 1.3;
+}
+
 .accounting-entry-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
+  /* 标签块 ↔ 输入块间隙 4px：小于行距 6px，两块才读作一组控件而非两个独立元素 */
+  gap: 4px;
+  margin-bottom: 6px;
 }
 
-.accounting-entry-row:last-child {
+/* 三段布局后 row 分布在 top/scroll/bottom 三个区容器里，全局 :last-child 会把每个区的
+   最后一行 margin 清零（账户→分类块、分类块→备注框间隔归零，与其他行不一致）。
+   仅 bottom 区最后一行去掉 margin（表单底部保持紧致），其余行一律统一 6px 行距。 */
+.accounting-entry-fields-bottom > .accounting-entry-row:last-child {
   margin-bottom: 0;
 }
 
+/* 分类宫格（借鉴随手记样式）：4 列圆底 emoji + 名称，装在独立区块（淡底圆角卡片）与
+   金额/账户行区隔；行首保留「分类」标签，块铺满行内剩余宽度（与账户输入框右缘对齐）。
+   块自身是唯一滚动容器（分类多时块内滚，标签与上下区块不动）。
+   选中格圆底 accent 淡染 + 描边环（color-mix 渐进增强：旧 WKWebView 回落 hover 底色，
+   见 docs/environment-traps.md）；名称 11px 不换行省略，长名不撑破格子。 */
+.accounting-entry-cat-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px 6px;
+  padding: 4px 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+}
+
+/* 分类标签块随宫格卡撑满全高（压过基础规则的 height:36px）、文字水平/垂直双居中
+   （display:flex 后原 text-align 失效，须显式 justify-content；文字块由基础 line-height
+   撑 34px 高、被 align-items 居中）。底色取宫格卡同款 secondary（压过基础的 primary）：
+   标签块与宫格卡同族成「分类组」，不跟输入框的黑。
+   块内滚动时标签钉在左侧不动；行间距与其余行一致（统一 6px，无额外 margin-top） */
+.accounting-entry-cat-row .accounting-entry-label {
+  height: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--background-secondary);
+}
+
+.accounting-entry-cat-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* 垂直居中：桌面端面板高、宫格自动行被 align-content:stretch 拉伸占满容器，
+     不居中则图标+文字顶贴磁贴上沿、下半留空（移动端行高≈内容高，无感） */
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 2px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.accounting-entry-cat-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 21px;
+  /* primary 底：与卡片块（secondary 底）拉开一层，圆底可见 */
+  background: var(--background-primary);
+}
+
+.accounting-entry-cat-name {
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-normal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accounting-entry-cat-cell.is-selected .accounting-entry-cat-icon {
+  background: var(--background-modifier-hover);
+  background: color-mix(in srgb, var(--interactive-accent) 18%, var(--background-secondary));
+  box-shadow: 0 0 0 2px var(--interactive-accent);
+}
+
+.accounting-entry-cat-cell.is-selected .accounting-entry-cat-name {
+  color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .accounting-entry-cat-cell:hover {
+    background: var(--background-modifier-hover);
+  }
+}
+
 /* 转账「⇅ 交换」按钮：夹在转出/转入两行之间。行高 0 不占布局，按钮绝对定位浮在两行
-   既有 12px 间隙上，水平对齐左侧 64px 标题文字列（即两个标题文字之间），纯符号无胶囊。
-   两行间隙整体在行界上方，间隙中点 = 行界上方 6px：按钮高 18px → top = -6 - 9 = -15px。 */
+   既有间隙上，水平对齐左侧标题块（width 60 与标签块同心，无内边距、纯居中），纯符号无胶囊。
+   间隙 = 上行 margin-bottom 6px（块布局 margin 塌缩，下行无 margin-top），整体在行界上方，
+   中点 = 行界上方 3px：按钮高 18px → top = -3 - 9 = -12px（原 -15 按 12px 间隙误推，偏高 3px）。 */
 .accounting-entry-swap-row {
   position: relative;
   height: 0;
@@ -251,11 +423,12 @@
 
 .accounting-entry-swap-row .accounting-entry-swap-btn {
   position: absolute;
-  top: -15px;
+  top: -12px;
   left: 0;
-  width: 64px;
+  width: 60px;
   height: 18px;
   padding: 0;
+  box-sizing: border-box;
   border: none;
   background: none;
   box-shadow: none;
@@ -274,11 +447,26 @@
 }
 
 .accounting-entry-label {
-  flex: 0 0 64px;
+  /* 行首标题块（记账页各输入行统一）：与右侧输入/选择控件**同高**（同 --ac-control-h token）、
+     同边框同圆角**同底色**（--background-primary）——行读作「标签块 + 输入块」拼合的
+     一个控件组，标签不再是有底悬浮裸字（键区 secondary-alt 底衬比输入框亮，标签块
+     刻意取更深的主底色与输入框同族）。块间隙走 .accounting-entry-row 的 gap: 4px。
+     列宽 60px（含边框），容纳最长「转出账户」「转入账户」四字标题（12px×4=48px，留余量
+     防真机字体略宽被省略号截断）；改此值须同步 .accounting-entry-swap-btn 的 width 保持 ⇅
+     与标题文字同心（两处均无内边距补偿，纯居中即同心）。
+     分类行由 .accounting-entry-cat-row 规则改 height:auto 随宫格卡撑满全高。
+     垂直居中用 line-height（=高 36px − 上下边框 2px）而非 display:flex：保持块级布局
+     让单行省略号照常生效（flex 下匿名子项不吃 text-overflow）。 */
+  flex: 0 0 60px;
+  box-sizing: border-box;
+  height: var(--ac-control-h);
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
-  line-height: 1;
+  line-height: calc(var(--ac-control-h) - 2px);
   text-align: center;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-input);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -309,6 +497,117 @@
   padding: 0 4px;
 }
 
+/* 重复规则摘要框（时间行重复态的只读框）：复用输入框视觉（.accounting-entry-modal
+   .accounting-entry-input 提供高度/边框/宽度），文本 muted 单行省略，点击进编辑弹窗 */
+.accounting-entry-repeat-summary {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 输入框 + 右侧内置按钮一体化（时间行「重复」开关、借贷「对方」＋）：外框沿用
+   .accounting-entry-input 的高度/边框/圆角（双类选择器压过其 padding），左侧 main 区
+   （日期控件/重复摘要/下拉）占满剩余宽度，右侧按钮是透明胶囊、激活态 accent 实底。 */
+.accounting-entry-input.accounting-inline-field {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 3px 0 8px;
+}
+
+.accounting-inline-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 内嵌原生下拉（借贷「对方」、记账页账户行）：剥掉自带边框/底色，保留统一的自定义箭头背景图，
+   视觉由外框提供（高度/边框/圆角从 .accounting-inline-field 继承）。
+   账户行名字超宽时 ellipsis 截断（余额固定右侧优先显示，2026-12-18 口径）。 */
+.accounting-entry-input.accounting-inline-field select.accounting-entry-input {
+  height: 100%;
+  border: none;
+  background-color: transparent;
+  padding: 0 24px 0 0;
+  text-overflow: ellipsis;
+}
+
+/* 账户行选中余额：固定框内右侧不缩（名字截断让位）、无括号纯数字——币种由账户名后缀/本位币语境标识 */
+.accounting-entry-account-bal {
+  flex: 0 0 auto;
+  align-self: center;
+  padding-right: 8px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+}
+
+/* 新建对方内联态：名字输入 + 币种下拉同装进一个框（原「新对方」独立行取消）。
+   两者都剥掉自带边框/底色，由外框统一提供视觉；币种用小型自绘 ▾ 箭头。 */
+.accounting-entry-input.accounting-inline-field input.accounting-inline-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.accounting-entry-modal input.accounting-inline-text:focus,
+.accounting-entry-modal input.accounting-inline-text:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.accounting-entry-input.accounting-inline-field select.accounting-inline-cur {
+  flex: 0 0 auto;
+  width: 58px;
+  height: 100%;
+  padding: 0 18px 0 0;
+  border: none;
+  background-color: transparent;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 9px) 50%, calc(100% - 5px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.accounting-inline-btn {
+  flex: 0 0 auto;
+  align-self: center;
+  height: calc(var(--ac-control-h) - 10px);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--ac-radius-input) - 3px);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .accounting-inline-btn:hover {
+    background: var(--background-modifier-hover);
+  }
+}
+
+.accounting-entry-input .accounting-inline-btn.accounting-entry-toggle-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
 .accounting-checkbox,
 .accounting-entry-checkbox {
   flex: 0 0 auto;
@@ -328,6 +627,18 @@
   line-height: 1.4;
 }
 
+/* 汇率行注释变体：嵌输入框（inline-field 外框）内右侧——收为内容宽固定占位、单行不换行，
+   输入值由内部 input flex 收缩让位，互不重叠。
+   弱化用 faint（与 placeholder 同级）：Obsidian 默认主题 muted 与 normal 只差一档，
+   框内读起来仍似正文（2026-12-18 用户反馈），faint 才有足够的弱化感。 */
+.accounting-entry-hint.accounting-entry-hint-infield {
+  flex: 0 0 auto;
+  align-self: center;
+  white-space: nowrap;
+  padding-right: 5px;
+  color: var(--text-faint);
+}
+
 .accounting-entry-from-note {
   margin-top: 4px;
   text-align: right;
@@ -337,14 +648,7 @@
   line-height: 1.4;
 }
 
-/* 负余额软警告：账户行尾 inline 红字（余额已并入选中项文本）。 */
-.accounting-entry-overdraft {
-  flex: 0 0 auto;
-  font-size: var(--font-ui-smaller);
-  margin-left: 4px;
-  color: var(--text-error);
-  white-space: nowrap;
-}
+/* 透支软警告：原账户行尾 inline 红字已改 Notice 浮出 2s（maybeOverdraftToast），零布局影响。 */
 
 /* 「?」渐进式帮助：summary 常驻 + 点击 ? 展开 detail（详见 openspec ui-help-disclosure）。 */
 .accounting-help-tip {
@@ -471,45 +775,58 @@
   min-height: 0;
 }
 
-/* 底部常驻 dock（计算器 + 保存键）：字段区滚动时恒贴底；data-no-swipe 由 TS 挂（轻扫守卫） */
+/* 底部常驻 dock（计算器 + 保存键）：字段区滚动时恒贴底；data-no-swipe 由 TS 挂（轻扫守卫）。
+   计算器面板自带顶部分隔线（.accounting-calc-host）；padding-top 8px 是「时间行底 → 键盘面板顶」
+   的主要间距（与字段容器 padding-bottom 2px 合计 10px），调间距改这里。 */
 .accounting-entry-footer {
   flex: 0 0 auto;
   display: flex;
   align-items: stretch;
   gap: 6px;
   padding-top: 8px;
-  border-top: 1px solid var(--background-modifier-border);
 }
 
-.accounting-entry-textarea {
+/* 备注框：高度固定与账户输入框一致（--ac-control-h），换行不撑高、框内滚动（无自动扩高）。
+   文本单行垂直居中；双类选择器压过 .accounting-entry-input 的 padding:0 8px。
+   max-height + field-sizing:fixed 兜底：任何外部规则（主题/环境）若把 height 改回 auto
+   或该环境默认 content sizing，也不允许换行撑高——超出走 overflow-y 滚动。 */
+.accounting-entry-modal .accounting-entry-textarea {
   width: 100%;
-  min-height: 48px;
-  /* 自动扩高封顶（entryModal fitNoteTextareaHeight 同口径）：防长备注被软键盘遮住无法选择文本 */
-  max-height: 15vh;
+  height: var(--ac-control-h) !important;
+  min-height: 0;
+  max-height: var(--ac-control-h);
+  padding: 6px 8px;
   resize: none;
   overflow-y: auto;
   line-height: 1.5;
+  field-sizing: fixed;
 }
 
-/* 保存键：键区右侧动作列底、占三份高（flex:3），大触控目标；Hero 语义 + accent 底不变。
-   加 1px 边框与同列次级键（.accounting-calc-key/aux 均有边框）视觉一致。 */
+/* 保存键：键区右侧动作列中段、占两份高（flex:2，与两侧 aux 1:2:1）——避免拉成竖条；
+   accent 实底仍为页内唯一主按钮。 */
 .accounting-entry-submit {
-  flex: 3 1 0;
+  flex: 2 1 0;
   min-width: 0;
   height: auto;
   border: 1px solid var(--background-modifier-border);
   border-radius: 8px;
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
+  /* 橙底/反白在键区提权规则处设置（单类 background 会被外部样式表盖掉，见
+     .accounting-calc-grid 提权块）；此规则只留布局 */
   font-size: var(--font-ui-normal);
   font-weight: 600;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: filter 80ms ease, transform 80ms ease;
 }
 
-/* 清除/再记：动作列上方两颗次级键（各占保存键三分之一高）——视觉/hover 由组合的 .accounting-btn-secondary
+.accounting-entry-submit:active {
+  filter: brightness(0.94);
+  transform: scale(0.98);
+}
+
+/* 粘贴/再记：动作列上下两颗次级键（各占一份高，保存键占两份）——视觉/hover 由组合的 .accounting-btn-secondary
    变体提供（双类选择器覆盖其 height/padding），此类只留布局覆盖 */
 .accounting-btn.accounting-entry-aux {
   flex: 1 1 0;
@@ -531,13 +848,35 @@
 }
 
 /* 金额计算器键盘（移动端，替代 iOS 系统数字键盘）。
-   金额框 readonly 抑制系统键盘，由本网格驱动表达式；提交边界求值。布局与桌面端一致。
+   金额框移动端 inputmode=none 抑制系统软键盘（仍可点按聚焦弹系统粘贴菜单），由本网格驱动表达式；
+   提交边界求值。布局与桌面端一致。
    计算器常驻记账页底部 dock（.accounting-entry-footer）内，不再点击金额框弹出。 */
 .accounting-amount-stack {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  /* 外币徽标（.accounting-amount-cur）的定位锚 */
+  position: relative;
+}
+
+/* 外币币种徽标：嵌金额框内左侧（muted 小字，绝对定位不占布局、指针穿透不挡点选聚焦）。
+   top:0 对齐框体（stack 首个子项即金额输入框，借贷「← 来自备注」在下方不影响）。 */
+.accounting-amount-cur {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  height: var(--ac-control-h);
+  display: flex;
+  align-items: center;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+/* 外币态金额框让出徽标宽度（ISO 4217 三字母码 + 间隙）；长数值右对齐不与徽标重叠 */
+.accounting-entry-modal input.accounting-amount-display.accounting-amount-has-cur {
+  padding-left: 48px;
 }
 
 .accounting-amount-display {
@@ -554,32 +893,23 @@
   box-shadow: 0 0 0 3px rgba(255, 59, 48, 0.4) !important;
 }
 
-.accounting-calc-preview-error {
-  color: var(--text-error);
-  font-weight: 600;
-}
-
 .accounting-calc-host {
   flex: 1 1 auto;
   min-width: 0;
+  /* 系统键盘式贴底面板：横向出血到屏幕边（抵消 contentEl 的 5px 内边距）、无圆角无阴影，
+     仅顶部一条分隔线；中性灰 secondary 让白键边界清晰。
+     高度收紧：键高 40 / 键间距 6 / 内边距 6，整体 5×40+4×6+12 = 236px，少挤上方表单
+     （40px 略低于 44pt 指南，换取表单可视高度，键宽仍 >60px）。 */
+  margin: 0 -5px;
   padding: 6px;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-}
-
-.accounting-calc-preview {
-  height: 24px;
-  margin-bottom: 6px;
-  padding: 4px 8px;
-  white-space: nowrap;
-  overflow: hidden;
-  border-radius: 4px;
   background: var(--background-secondary);
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-  text-align: right;
+  /* 运算符列/「=」/「保存」共用 mac 计算器橙（iOS 深色 #ff9f0a，2026-12-18 用户指定借鉴）；
+     动作列「保存」在 calc-host 内、可直接解析此变量。 */
+  --ac-calc-orange: #ff9f0a;
+  border: none;
+  border-top: 1px solid var(--background-modifier-border);
+  border-radius: 0;
+  box-shadow: none;
 }
 
 /* 键区主体：5 等分列网格——左 4 份为数字键网格（内嵌 4 列，列宽恰与外侧等宽）+ 右 1 份动作列
@@ -607,37 +937,134 @@
 .accounting-calc-key {
   height: var(--ac-control-h-hero);
   padding: 0;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 6px;
+  /* 现代扁平白键：无边框，仅极轻投影区分于面板；圆角 12px、键高 40px（v3 收紧高度） */
+  border: none;
+  border-radius: 12px;
   background: var(--background-primary);
   color: var(--text-normal);
-  font-size: var(--font-ui-medium);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  /* 数字键：17px/600 等宽数字（2026-12-18 由 22px 收小——相对周边表单字号过大显突兀；
+     层级区分改由按钮底色承担，见 --util/--op/--eq） */
+  font-size: 17px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
+  /* 按压态 = 背景降一档 + 轻微缩放，80ms 过渡（触屏没有 hover，:active 是唯一触感反馈） */
+  transition: background-color 80ms ease, transform 80ms ease, box-shadow 80ms ease;
+  touch-action: manipulation;
 }
 
+/* 层级区分由按钮底色承担（2026-12-18）：功能键（⌫ C % +/-）：14px/500 muted；
+   运算符（÷ × − +）与「=」：mac 计算器橙实底 + 反白（借鉴 mac 运算符列，18px）；
+   数字键白底 17px/600。橙色变量定义在 .accounting-calc-host。 */
 .accounting-calc-key--util {
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text-muted);
 }
 
 .accounting-calc-key--op {
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 500;
 }
 
-/* hover 仅桌面指针设备；触屏（iOS WebView）:hover 会粘住，包进 @media (hover:hover)。 */
+.accounting-calc-key--eq {
+  font-size: 18px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+/* 橙底/反白单独提权 0,3,0（与 hover/active 覆盖同级）：单类静止态 background 被
+   外部样式表盖掉、只有 hover 可见（2026-12-18 实测；memory「Obsidian 主题压制插件样式」同型） */
+.accounting-calc-grid .accounting-calc-key.accounting-calc-key--op {
+  background: var(--ac-calc-orange);
+  color: var(--text-on-accent);
+}
+
+.accounting-calc-grid .accounting-calc-key.accounting-calc-key--eq {
+  background: var(--ac-calc-orange);
+  color: var(--text-on-accent);
+}
+
+/* 功能键深一档底衬（与白底数字键区分，2026-12-18 用户指定）。首版 --background-modifier-hover
+   仅 4~8% 半透明罩色、白键上肉眼不可辨（「没有体现出来」实锤），改 secondary-alt 实色；
+   !important 兜底（与橙键同型的外部盖单类问题 + 保深度不被主题变量漂移稀释）。
+   底色恒定：悬停无变化、按压靠 :active 缩放反馈。 */
+.accounting-calc-grid .accounting-calc-key.accounting-calc-key--util {
+  background: var(--background-secondary-alt) !important;
+}
+
+/* 橙底键不被通用 hover/active 的灰底覆盖（双类提权压过后面的单类 :hover/:active，
+   不管书写顺序）：hover 提亮 / 按压压暗（mac 计算器同款反馈） */
+@media (hover: hover) {
+  .accounting-calc-key.accounting-calc-key--op:hover,
+  .accounting-calc-key.accounting-calc-key--eq:hover {
+    background: var(--ac-calc-orange);
+    filter: brightness(1.08);
+  }
+}
+
+.accounting-calc-key.accounting-calc-key--op:active,
+.accounting-calc-key.accounting-calc-key--eq:active {
+  background: var(--ac-calc-orange);
+  filter: brightness(0.88);
+}
+
+/* 动作列「保存」同款 mac 橙（0,3,0 提权，同上被外部样式表盖单类的问题）；hover 提亮沿用
+   .accounting-entry-submit:hover 的 filter，无需另写底色 */
+.accounting-calc-body .accounting-calc-actions .accounting-entry-submit {
+  background: var(--ac-calc-orange);
+  color: var(--text-on-accent);
+}
+
+/* hover 仅桌面指针设备；触屏（iOS WebView）:hover 会粘住，包进 @media (hover:hover)。
+   运算符键静止态即 hover 色，悬停无变化、按压靠 :active 缩放反馈。 */
 @media (hover: hover) {
   .accounting-calc-key:hover {
     background: var(--background-modifier-hover);
   }
 }
 
+/* 按压态放在 hover 之后（同特异性后者胜）：触屏点按也能立即看到下沉反馈 */
+.accounting-calc-key:active {
+  background: var(--background-modifier-hover);
+  transform: scale(0.97);
+}
+
+/* 账户页两段式布局：contentEl 自身不滚（flex 列），头区（.accounting-view-fixed）固定，
+   列表走 .accounting-view-scroll 内滚——iOS 橡皮筋回弹只作用于滚动体，头区不被带动
+   （2026-12-18 由 sticky 方案改此结构：sticky 在 iOS 回弹时会随内容整体下移）。 */
 .accounting-balance-modal {
   max-width: 800px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 账户页头区（概况：净资产卡+汇总行+筛选工具行；规划：汇总卡+工具行）：固定不滚 */
+.accounting-view-fixed {
+  flex: 0 0 auto;
+}
+
+/* 账户页滚动体：唯一滚动层（-webkit-overflow-scrolling 保 iOS 惯性滚动），头区不被带动。
+   必须显式 overflow-x:hidden：单轴设 auto 时另一轴的 visible 按规范计算为 auto，收益表
+   数字列较宽时整页会跟着手指横移、且 bindSwipeTabs 的横向滚动守卫会因此缴械轻扫
+   （滑了不切视图）——隐藏后页面不横移，轻扫直达视图切换；横向看全图仍由
+   .accounting-trend-chart-wrap 自身的滚动容器承担（data-no-swipe，不受影响）。 */
+.accounting-view-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 .accounting-nw-hero {
   border-radius: 12px;
   padding: 14px 16px;
-  margin-bottom: 10px;
+  /* 离顶 4px（2026-12-18 三 tab 减半统一）、离下 8px */
+  margin-top: 4px;
+  margin-bottom: 8px;
   border: 1px solid var(--background-modifier-border);
   /* 兜底：color-mix / 自定义主题缺 --color-cyan 等变量时降级为次级背景 */
   background: var(--background-secondary);
@@ -654,6 +1081,39 @@
   background: linear-gradient(135deg,
       color-mix(in srgb, var(--color-red) 32%, var(--background-secondary)),
       color-mix(in srgb, var(--color-pink) 24%, var(--background-secondary)));
+}
+
+/* 主位 + 右侧两行小字（固定/流动资产）：横向 flex，卡片高度仍由主位（label+大数字）撑定，
+   右列两行 small 字总高低于大数字行，卡片大小不变。右列右对齐、窄屏折行不撑破。 */
+.accounting-nw-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.accounting-nw-hero-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.accounting-nw-hero-side {
+  flex: 0 0 auto;
+  max-width: 45%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: right;
+}
+
+.accounting-nw-hero-side-line {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 
 .accounting-nw-hero-label {
@@ -729,7 +1189,7 @@
 .accounting-grouping-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px; /* 工具行按钮间距统一 8px（与流水页排序栏/筛选卡 --acc-gap 同口径，2026-12-17 定） */
   margin-bottom: 10px;
 }
 
@@ -884,10 +1344,10 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  /* 触控行高：原 padding 3px 过密、相邻可点区几乎相连易误触，提到 12px 对齐 §4.8 列表行基线
-    （流水行 10px / 账本行 12px）；border-bottom 给每行明确视觉边界，避免密排行列里
-     左名称与右金额跨行错认。分组最后一行去线（见下 .accounting-group .accounting-row:last-child）。 */
-  padding: 12px 4px;
+  /* 触控行高：原 3px 过密易误触提到 12px（§4.8 列表行基线）；2026-12-18 用户裁量为 8px——
+    仍保留可点行间距与 border-bottom 边界，比流水行（10px）更紧凑。
+    分组最后一行去线（见下 .accounting-group .accounting-row:last-child）。 */
+  padding: 8px 4px;
   border-bottom: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-small);
 }
@@ -915,31 +1375,43 @@
   white-space: nowrap;
 }
 
-/* 子账户 ↳ 指示符：比正文字号稍小，颜色弱化，与名称保持间距；margin-left 与独立账户
-   ◇ 起始位拉开，形成「父聚合头 → ↳ 子账户」的缩进层级（对齐收益预估页形态）。 */
+/* 子账户 ◈ 指示符：比正文字号稍小，颜色弱化，与名称保持间距；margin-left 与独立账户
+   ◇ 起始位拉开，形成「父聚合头 → ◈ 子账户」的缩进层级（对齐收益预估页形态）。
+   text-stroke 增粗空心字形（2026-12-18 实测 ◇ 与实心 ❖ 同色但暗像素差 57%，观感偏轻）。 */
 .accounting-row-sub-icon {
-  font-size: 0.85em;
-  color: var(--text-muted);
+  font-size: calc(var(--font-ui-smaller) * 0.85);
+  color: var(--accounting-child-icon-color);
+  -webkit-text-stroke: 0.4px currentColor;
   margin-right: 2px;
   margin-left: 16px;
 }
 
-/* 分组模式扁平化的子账户：保留 ↳ 图标但去 16px 左缩进（父挂靠由 → 父账户名徽章表达） */
+/* 分组模式扁平化的子账户：保留 ◈ 图标但去 16px 左缩进（父挂靠由 → 父账户名徽章表达） */
 .accounting-row-sub-icon-flat {
   margin-left: 0;
 }
 
-/* 主账户 ◆ 指示符（有子账户的父账户）：与子账户指示符同口径，与预估收益页一致 */
+/* 父账户 ◆ 指示符（有子账户的父账户行、合行下父自身行、收益明细主行）：灰色（公共 token
+   --accounting-parent-icon-color） */
 .accounting-row-parent-icon {
-  font-size: 0.85em;
-  color: var(--text-muted);
+  font-size: calc(var(--font-ui-smaller) * 0.85);
+  color: var(--accounting-parent-icon-color);
   margin-right: 2px;
 }
 
-/* 普通账户 · 指示符：与主/子账户同口径，占位对齐 */
+/* 组合账户 ❖ 指示符（概况合行、收益组头）：黑色（公共 token
+   --accounting-merged-icon-color，2026-12-18 由 accent 改黑），与父账户灰分离 */
+.accounting-row-merged-icon {
+  font-size: calc(var(--font-ui-smaller) * 0.85);
+  color: var(--accounting-merged-icon-color);
+  margin-right: 2px;
+}
+
+/* 普通账户 · 指示符：与主/子账户同口径，占位对齐；空心 ◇ 同款 text-stroke 增粗 */
 .accounting-row-regular-icon {
-  font-size: 0.85em;
-  color: var(--text-muted);
+  font-size: calc(var(--font-ui-smaller) * 0.85);
+  color: var(--accounting-regular-icon-color);
+  -webkit-text-stroke: 0.4px currentColor;
   margin-right: 2px;
 }
 
@@ -958,19 +1430,13 @@
      视觉引导（点金额→调余额）；tabular-nums 等宽让多行金额成柱状对齐，扫读不串行（§4.10）。
      浅底实色 fallback 在前、color-mix 渐进增强在后（旧 WKWebView 不认时降级，见 docs/environment-traps.md）。 */
   align-self: center;
+  /* 金额框前预留空白：备注长时名称区省略号截断，不把文字顶到金额胶囊边上 */
+  margin-left: 16px;
   padding: 3px 10px;
   border-radius: 6px;
   background: var(--background-secondary);
   background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-secondary));
   font-variant-numeric: tabular-nums;
-}
-
-/* 合并账户父行金额胶囊内的「（自身 ¥x）」括注 */
-.accounting-row-amount-own {
-  font-size: 10px;
-  color: var(--text-muted);
-  margin-left: 4px;
-  white-space: nowrap;
 }
 
 /* 点按反馈（:active 移动端可用、抬起即消失不粘，无需 hover 守卫；仅 :hover 才会粘，见 §6）：
@@ -1003,15 +1469,8 @@
   margin-left: 4px;
 }
 
-/* 父账户金额胶囊内小字（不分组聚合头：「合计」前缀 + 「（自身 ¥x）」后缀，
-   与主数字同一点击热区；小字弱化不与主数字抢视觉） */
-.accounting-row-amount-tag {
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--text-muted);
-  margin-right: 4px;
-  white-space: nowrap;
-}
+/* 合行金额前缀「合」小字已撤（2026-12-18 用户裁定：合并口径由名称后缀「（合）」统一承载，
+   金额块只留数字） */
 
 .accounting-hidden {
   margin-top: 12px;
@@ -1045,7 +1504,7 @@
 .accounting-filter-box {
   /* token 内聚在筛选盒自身（不依赖 .accounting-app 外层作用域），后代控件统一引用。
      控件高度已归并到全局紧凑档 --ac-control-h-compact（与工具条/列表小按钮一致）；此处仅保留间距 token。 */
-  --acc-gap: 6px;
+  --acc-gap: 8px;
   --acc-row-gap: 10px;
   /* 绿色淡底卡片：先写实色 fallback（iOS WKWebView 可能不认 color-mix，退化为次级底色而非透明），
      再叠一层 ~10% 绿色调，亮/暗主题自适应；绿色呼应应用「绿=正向」语义。
@@ -1270,7 +1729,7 @@
 .accounting-sort-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   padding: 0 0 4px 12px;
   font-size: var(--font-ui-smaller);
   line-height: 1.2;
@@ -1282,10 +1741,18 @@
   font-weight: 600;
 }
 
+/* 档位钮：span 点按弹出菜单（沿用 span 以彻底控制行高、避开 iOS 原生 select 最小高度），
+   盒模型对齐右侧图标钮/新建账户按钮口径：--ac-control-h-compact 高 + 描边圆角 + 0 10px 内距，整行控件同高 */
 .accounting-sort-bar .accounting-sort-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  box-sizing: border-box;
+  height: var(--ac-control-h-compact);
+  padding: 0 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-btn);
+  background: var(--background-secondary);
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
   line-height: 1.2;
@@ -1300,7 +1767,8 @@
 }
 
 /* 排序栏右侧紧凑 secondary 按钮族：「选择/完成」(.accounting-batch-toggle) + 「展开/折叠」(.accounting-collapse-toggle) 共享视觉；
-   margin-left:auto 仅给 batch-toggle 把整组推到行尾，collapse-toggle 紧随其后（右侧紧挨「选择」）。 */
+   时间序「展开/折叠」在前、「选择」紧随，右组组首挂 .accounting-sort-right 推右（组首随排序档/空列表变化，见 TS），
+   「排序」标签与档位钮因此留在行首。 */
 :is(.accounting-batch-toggle, .accounting-collapse-toggle) {
   display: inline-flex;
   align-items: center;
@@ -1316,14 +1784,41 @@
   cursor: pointer;
 }
 
-.accounting-batch-toggle {
+/* 右组推右锚：挂在组首元素上（时间序=展开/折叠、非时间序/空列表=选择），组内其余按钮紧随不分离 */
+.accounting-sort-right {
   margin-left: auto;
 }
 
+/* 图标态变体（流水排序栏的展开/折叠、选择/完成）：文字去掉改 lucide 图标，收成方块紧凑按钮；
+   宽度统一固定 32px（高仍走 --ac-control-h-compact 紧凑档） */
+:is(.accounting-collapse-toggle.accounting-collapse-toggle--icon, .accounting-batch-toggle.accounting-batch-toggle--icon) {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+:is(.accounting-collapse-toggle--icon, .accounting-batch-toggle--icon) svg {
+  width: 14px;
+  height: 14px;
+}
+
 @media (hover: hover) {
-  :is(.accounting-batch-toggle, .accounting-collapse-toggle):hover {
+  :is(.accounting-batch-toggle, .accounting-collapse-toggle, .accounting-sort-bar .accounting-sort-btn):hover {
     background: var(--background-modifier-hover);
     color: var(--text-normal);
+  }
+}
+
+/* 禁用占位（筛选激活时分组恒展开，展开/折叠切换无意义）：灰态、无 hover 反馈，保持工具行宽度稳定 */
+:is(.accounting-batch-toggle, .accounting-collapse-toggle):disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  :is(.accounting-batch-toggle, .accounting-collapse-toggle):disabled:hover {
+    background: var(--background-secondary);
+    color: var(--text-muted);
   }
 }
 
@@ -1410,11 +1905,24 @@
   cursor: not-allowed;
 }
 
-/* 批量删除：复用 batch-go 紧凑尺寸，红底区分危险操作；不占 margin-left:auto（紧跟批量修改之后） */
+/* 批量删除：复用 batch-go 紧凑尺寸；不占 margin-left:auto（紧跟修改之后）。
+   弱化（2026-12-22 用户裁定「删除钮不比旁边显眼」延伸到实底红）：改与 .accounting-batch-sec
+   同档中性灰，比旁边 accent 实底的「批量修改」弱一档；危险把关由批量删除的二次确认承担。
+   禁用态须在 danger 之后声明覆盖回灰（specificity 同为双类，后者胜）——danger 恒在类上，
+   未选中条目时靠 disabled 属性进这里，按钮位置不随选中状态跳。 */
 .accounting-batch-go.accounting-batch-go-danger {
   margin-left: 0;
-  background: var(--color-red);
-  border-color: var(--color-red);
+  background: var(--background-secondary);
+  border-color: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.accounting-batch-go.accounting-batch-go-danger:disabled,
+.accounting-batch-go.accounting-batch-go-danger.accounting-batch-go-disabled {
+  background: var(--background-modifier-border);
+  border-color: var(--background-modifier-border);
+  color: var(--text-faint);
+  cursor: not-allowed;
 }
 
 @media (hover: hover) {
@@ -2184,7 +2692,7 @@
   margin-bottom: 8px;
 }
 
-/* 账户操作菜单（余额页点账户名弹出的两选项居中子弹窗） */
+/* 账户操作菜单（余额页点账户名弹出的居中子弹窗）：标题 + 2 列功能块磁贴 */
 .accounting-action-title {
   font-size: var(--font-ui-medium);
   font-weight: 600;
@@ -2192,38 +2700,42 @@
   margin-bottom: 8px;
 }
 
-.accounting-action-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  background: var(--background-modifier-border);
-  border-radius: 6px;
-  overflow: hidden;
+.accounting-action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
   margin-bottom: 12px;
 }
 
-.accounting-action-item {
+.accounting-action-tile {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  width: 100%;
-  padding: 14px 16px;
+  gap: 2px;
+  min-height: 76px;
+  padding: 10px 8px;
   border: none;
-  background: var(--background-primary);
+  border-radius: 8px;
+  background: var(--background-secondary);
   color: var(--text-normal);
-  font-size: var(--font-ui-small);
   cursor: pointer;
+  text-align: center;
 }
 
 /* hover 仅悬停设备生效：iOS 触屏 :hover 会粘住，统一 @media(hover:hover) 守卫 */
 @media (hover: hover) {
-  .accounting-action-item:hover {
+  .accounting-action-tile:hover {
     background: var(--background-modifier-hover);
   }
 }
 
-.accounting-action-item-text {
+.accounting-action-tile-icon {
+  font-size: var(--font-ui-large);
+  line-height: 1;
+}
+
+.accounting-action-tile-text {
   font-size: var(--font-ui-small);
   font-weight: 500;
 }
@@ -2447,6 +2959,21 @@
   margin: 0 auto !important;
   contain: layout;
   /* 顶避让带已统一提到基座（两端同值 safe-area+52），此处不再单独设 padding-top。 */
+
+  /* PC 端面板（2026-12-25 用户裁定，经 78→88→94→100 四轮加实定格）：本体全实色，
+     玻璃感只保留形态层——圆角 + 描边 + 深阴影 + 两侧半透明遮罩（blur 见 .modal-bg 规则）。
+     radius 需 !important 压基座的 0。 */
+  background-color: var(--background-primary);
+  border-radius: 12px !important;
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.35);
+}
+
+/* PC 端窄面板两侧遮罩：完全实色（2026-12-25 用户裁定定格：80%→100%）——两侧纯黑框，
+   背后内容零可见。:has 守卫锁定「本插件的桌面全屏页」（.accounting-desktop 只在 PC 打），
+   移动端铺满视口没有两侧、不命中；sub-modal/detail-sheet 桌面弹窗也不受影响。 */
+.modal-container.accounting-app:has(> .modal.accounting-fullscreen.accounting-desktop) > .modal-bg {
+  background-color: rgb(0, 0, 0);
 }
 
 .accounting-entry-modal {
@@ -2545,6 +3072,9 @@
   color: var(--text-muted);
   font-size: var(--font-ui-small);
   cursor: pointer;
+  /* 激活/悬停变色平滑过渡（切 tab 与轻扫切换）：只过渡颜色类属性，零重排；
+     font-weight 600 仍瞬变（非可插值属性，动画它反而引发布局抖动） */
+  transition: color 0.15s ease, border-bottom-color 0.15s ease;
 }
 
 .accounting-settings-tab-active {
@@ -2762,6 +3292,52 @@
   animation: accounting-slide-in-left 0.18s ease-out both !important;
 }
 
+/* 二级视图切换滑入（账户/报表页轻扫与点 tab 切视图，JS 侧 playViewEnter 挂类）：向左滑=next=
+   新视图从右入，与页间导航 accounting-slide-* 同语义。0.35 透明度起步 + 28px 位移：二级切换是
+   轻量过渡，不做整页 100% 位移（那是页面跳转的分量）。
+   !important + 同前缀特异性 (0,3,0) 压过 onOpen 遗留在 contentEl 上的 accounting-slide-* 动画
+   （both !important 常驻不摘，否则本动画被其吞掉）；终态 = translateX(0) + opacity 1，类保留
+   不摘——摘类会让底层 slide 动画重新套用并重触发一次（JS 注释见 swipeTabs.playViewEnter）。
+   尊重系统「减弱动态效果」。 */
+@keyframes accounting-view-enter-right {
+  from {
+    opacity: 0.35;
+    transform: translateX(28px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes accounting-view-enter-left {
+  from {
+    opacity: 0.35;
+    transform: translateX(-28px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.modal-container.accounting-app .accounting-view-enter-right {
+  animation: accounting-view-enter-right 0.2s ease-out both !important;
+}
+
+.modal-container.accounting-app .accounting-view-enter-left {
+  animation: accounting-view-enter-left 0.2s ease-out both !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-container.accounting-app .accounting-view-enter-right,
+  .modal-container.accounting-app .accounting-view-enter-left {
+    animation: none;
+  }
+}
+
 /* 设置页：账本切换卡片（自定义列表，把原本散落的 h2/说明/setting-item/刷新按钮收敛成一张卡片）。
    当前账本高亮：accent 色调底 + 左侧 accent 竖条（inset shadow 不挤布局）+ 「当前」胶囊。 */
 .accounting-ledger-card {
@@ -2892,6 +3468,17 @@
   white-space: nowrap;
 }
 
+/* 周期账规则行周期信息（周期 + 金额）：主体信息，正文级（small + 500），
+   主题强调色（--interactive-accent，与账本名选中态同色系；2026-12-25 由语义红改来——红太亮眼） */
+.accounting-ledger-recurring-line {
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  color: var(--interactive-accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 关于 panel：键值对行（label 固定列宽，value 跟随；最后一行去底边）。 */
 .accounting-about-row {
   display: flex;
@@ -2994,9 +3581,10 @@ details[open]>.accounting-collapsible-head::before {
   }
 }
 
-/* 流水按月分组（transactionListModal 时间序视图）：复用 .accounting-collapsible-head 折叠头基线，
-   月份卡 details 清零 margin（间距靠父 .accounting-transaction-list 的 flex gap）；标题行=月份+笔数（左）
-   + 收入/支出/月末余额（右，margin-left:auto 顶到末端，窄屏 flex-wrap 换行）。金额色复用 positive/negative。 */
+/* 流水按月分组（transactionListModal 时间序视图）——月分组卡片化（与桌面端 MonthGroupedList 同构）：
+   每月一张卡（border+圆角，primary 底），卡头=浅色条（secondary 底，sticky 卡内推挤式吸顶），
+   交易行=卡内平铺行（透明底、行间 hairline 分隔），替代旧「白画布+深色行卡」的凹陷观感。
+   标题行=月份+笔数（左）+ 收入/支出/月末余额（右，margin-left:auto 顶到末端）。金额色复用 positive/negative。 */
 .accounting-month-group {
   margin: 0;
 }
@@ -3005,47 +3593,69 @@ details[open]>.accounting-collapsible-head::before {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: var(--background-primary);
-  /* 不透明，遮住滚过的交易行；与列表区同色 */
   flex-wrap: wrap;
 }
 
-/* 时间序按月分组视图：列表 flex gap 在相邻月份头之间留透明缝，默认仅最新月展开、其余月份组折叠
-   后只剩 summary，相邻两头间仅隔这条缝，右侧 overlay 滚动条穿缝可见。
-   解法：列表 gap 清零、相邻月份组紧贴（无缝可透）；原间距吸收进月份头自身上下 padding——padding
-   属头背景区，背景覆盖整头，头明显加高且相邻两头背景连续，缝消失。组内交易行间距由 details 内
-   flex gap 承接（行间透明属正常列表观感）。 */
+/* 相邻月份卡之间恢复 gap（取 --ac-gap-md=8px，对齐桌面 space-y-2；比行距略宽即可撑起分组观感）；列表铺不透明 primary 底
+   兜底保留——卡间缝透出的是同色画布而非滚动内容，右侧 overlay 滚动条压在纯色上（旧「滚动条穿缝」
+   问题的兜底只要「缝里不是透明」即成立）。 */
 .accounting-transaction-list--grouped {
-  gap: 0;
+  gap: var(--ac-gap-md);
   background: var(--background-primary);
-  /* 兜底：整个分组列表铺不透明底，内部任意元素残留的透明缝（summary margin、details 间距等）透出的都是同色，滚动条不再穿缝 */
 }
 
+/* 月份卡：border+圆角卡体。overflow 保持 visible——卡上 overflow:hidden 会把 sticky 吸顶参照
+   劫持到卡自身（头永不吸顶），圆角改由头/末行自带半径补齐。 */
 .accounting-transaction-list--grouped .accounting-month-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  /* 组内交易行间距 */
+  gap: 0;
+  /* 卡内行间距由行间 hairline 分隔线承接 */
   margin: 0;
   /* 覆盖 <details> UA/主题默认 margin */
   background: var(--background-primary);
-  /* 背景提升到 details：吸收 summary 上/下任何默认 margin/padding 产生的透明缝，相邻月份组背景连续，滚动条不再穿缝 */
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-btn);
 }
 
+/* 卡头=浅色条：不透明 secondary（sticky 吸顶时自身背景随头固定，否则文字固定、背景滚走）。
+   收起态=整卡即头，四角全圆；展开态见下（只圆上两角）。 */
 .accounting-transaction-list--grouped .accounting-month-head {
-  padding-top: calc(var(--ac-card-head-y, 8px) + 6px);
-  padding-bottom: calc(var(--ac-card-head-y, 8px) + 6px);
   margin: 0;
-  /* 干掉 <summary> 在 flex 容器内的默认 margin-block，消除头底部的透明带 */
-  background: var(--background-primary);
-  /* 吸顶时自身背景必须不透明并随 sticky 固定，否则文字固定、背景滚走 */
-  align-items: center;
-  /* 头加高后，内容（含右侧 totals）整体垂直居中，避免文字靠上 */
+  /* 干掉 <summary> 在 flex 容器内的默认 margin-block，消除头底部透明带 */
+  background: var(--background-secondary);
+  border-radius: var(--ac-radius-btn);
 }
 
-/* 相邻月份头之间的视觉分隔线：贴在下一个 details 的顶部（margin 塌缩可靠），首组无前邻不画。 */
-.accounting-transaction-list--grouped .accounting-month-group+.accounting-month-group {
+.accounting-transaction-list--grouped .accounting-month-group[open]>.accounting-month-head {
+  border-radius: var(--ac-radius-btn) var(--ac-radius-btn) 0 0;
+}
+
+/* 卡内交易行：平铺行（去卡片底/边框），行间 hairline 分隔（首行贴头不画线）；末行补下圆角，
+   多选高亮/hover 的方形底色不戳出卡体圆角。横向 padding 对齐卡头文字。 */
+.accounting-transaction-list--grouped .accounting-transaction-row {
+  padding: 10px var(--ac-card-pad-x);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+}
+
+.accounting-transaction-list--grouped .accounting-transaction-row+.accounting-transaction-row {
   border-top: 1px solid var(--background-modifier-border);
+}
+
+@media (hover: hover) {
+  .accounting-transaction-list--grouped .accounting-transaction-row:hover {
+    background: var(--background-modifier-hover);
+  }
+}
+
+.accounting-transaction-list--grouped .accounting-transaction-row.accounting-tx-selected {
+  background: var(--background-modifier-hover);
+}
+
+.accounting-transaction-list--grouped .accounting-transaction-row:last-child {
+  border-radius: 0 0 var(--ac-radius-btn) var(--ac-radius-btn);
 }
 
 /* 右侧收入/支出/余额在窄屏 flex-wrap 下会换行成第二行，把月份名挤到头部上半区，视觉上文字偏上。
@@ -3081,11 +3691,6 @@ details[open]>.accounting-collapsible-head::before {
 
 .accounting-month-balance {
   color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-}
-
-.accounting-sort-hint {
-  color: var(--text-faint);
   font-size: var(--font-ui-smaller);
 }
 
@@ -3414,6 +4019,12 @@ details[open]>.accounting-collapsible-head::before {
   padding: var(--ac-card-pad-y) var(--ac-card-pad-x);
 }
 
+/* 币种卡操作行（添加币种/保存/取消）：覆盖共享的居中为左对齐——与汇率表网格同缩进，消除孤立居中钮 */
+.accounting-currency-actions {
+  justify-content: flex-start;
+  padding: 0 var(--ac-card-content-x) var(--ac-card-pad-y);
+}
+
 .accounting-backup-card-body {
   gap: 10px;
 }
@@ -3453,12 +4064,22 @@ details[open]>.accounting-collapsible-head::before {
 .accounting-ledger-create {
   height: var(--ac-control-h-compact);
   padding: 0 10px;
-  border: 1px solid var(--interactive-accent);
+  border: none; /* 实色 accent 钮去描边（原边框色=底色隐形，主题下可能显形），2026-12-17 */
   border-radius: var(--ac-radius-btn);
   background: var(--interactive-accent);
   color: var(--text-on-accent);
   font-size: var(--font-ui-smaller);
   cursor: pointer;
+}
+
+/* 「＋」新建账户方块变体（仅余额页工具行用）：固定 32px 宽、去内距居中加号，与排序栏图标钮同宽口径 */
+.accounting-ledger-create--icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 32px;
+  padding: 0;
 }
 
 @media (hover: hover) {
@@ -3528,27 +4149,15 @@ details[open]>.accounting-collapsible-head::before {
   cursor: pointer;
 }
 
-/* 删除钮 .accounting-ledger-delete 静态 danger ghost：红字 + 红边 + 透明底。
-   原仅 hover 变红（@media hover），但移动端触屏无 hover → 删除钮恒为中性灰、与改名/切换无别、零危险警示。
-   故给静态 danger 视觉；hover（仅指针设备）加深为实底红白。
-   用 :is() 列出全部承载该类的父容器（账本/周期账/分类/分组的 .accounting-ledger-actions、
-   币种行 .accounting-currency-rate-row、备份 .accounting-backup-actions）抬到 (0,2,0)，
-   干净压过各容器 button 基线 (0,1,1)，免 !important。 */
-:is(.accounting-ledger-actions, .accounting-backup-actions, .accounting-currency-rate-row) .accounting-ledger-delete {
-  border: 1px solid var(--text-error);
-  background: transparent;
-  color: var(--text-error);
-}
+/* 删除钮 .accounting-ledger-delete：**无独立样式，走各容器 button 基线**（中性灰，与改名/切换一致）。
+   2026-12-18 曾给静态 danger ghost（红字红边），2026-12-22 用户裁定弱化——实际观感比同排其他按钮
+   都突出，回归基线；危险把关由点击后的 confirm 弹窗承担。大按钮删除（如流水详情删交易）仍用
+   .accounting-btn-danger（实底红）。类名保留在 DOM 上，勿再给小删除钮加静态红样式。 */
 
 @media (hover: hover) {
   .accounting-ledger-actions button:hover {
     color: var(--text-normal);
     background: var(--background-modifier-hover);
-  }
-
-  :is(.accounting-ledger-actions, .accounting-backup-actions, .accounting-currency-rate-row) .accounting-ledger-delete:hover {
-    background: var(--text-error);
-    color: var(--text-on-accent);
   }
 }
 
@@ -3698,35 +4307,110 @@ details[open]>.accounting-collapsible-head::before {
   color: var(--color-red);
 }
 
-/* 年化率整行宽卡（预估收益视图）：跨满 stat-cards 网格列 */
-.accounting-stat-card-wide {
-  grid-column: 1 / -1;
+/* 三数字卡可点（下钻当前区间流水，与趋势明细卡同模式）：手型 + hover/按压反馈 */
+.accounting-stat-card-link {
+  cursor: pointer;
 }
 
-/* 卡内 收益率/费息率/净收益率 三个带小标签的年化数字 */
-.accounting-yield-rates {
+.accounting-stat-card-link:hover,
+.accounting-stat-card-link:active {
+  background: var(--background-modifier-hover);
+}
+
+/* 预估收益顶部汇总（参考账户概况 nw-hero 渐变卡）：金额行 3 列 + 分隔线 + 年化率行 3 列收进一个区块。
+   渐变与 --neg 预警同 nw-hero 写法：color-mix 前先写实色 fallback 兜底（WKWebView 可能不认 color-mix）。 */
+.accounting-yield-hero {
+  position: relative; /* ? 角标定位锚点（绝对定位右上角） */
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 8px; /* 离下统一 8px（离顶由 .accounting-yield-view padding-top 8px 承载，三 tab 同口径） */
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  background: linear-gradient(135deg,
+      color-mix(in srgb, var(--color-green) 32%, var(--background-secondary)),
+      color-mix(in srgb, var(--color-cyan) 24%, var(--background-secondary)));
+}
+
+.accounting-yield-hero--neg {
+  background: var(--background-secondary);
+  background: linear-gradient(135deg,
+      color-mix(in srgb, var(--color-red) 32%, var(--background-secondary)),
+      color-mix(in srgb, var(--color-pink) 24%, var(--background-secondary)));
+}
+
+.accounting-yield-hero-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
+  gap: 12px;
 }
 
-.accounting-yield-rate {
+/* 汇总卡右上角 ? 币种口径角标：绝对定位角上（hero 有 padding 不挤内容行；说明浮层右对齐展开） */
+.accounting-yield-hero .accounting-header-help {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  margin-left: 0;
+}
+
+.accounting-yield-hero-row--sub {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.accounting-yield-hero-cell {
   min-width: 0;
 }
 
-.accounting-yield-rate-label {
+.accounting-yield-hero-cell-label {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
-  margin-bottom: 2px;
 }
 
-.accounting-yield-rate-value {
+.accounting-yield-hero-cell-value {
   font-size: var(--font-ui-medium);
   font-weight: 700;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 分布维度切换（预估收益单卡三维度合并）：紧凑 pill，选中 accent 实色；无数据维度禁用占位 */
+.accounting-yield-dist-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.accounting-yield-dist-tab {
+  height: var(--ac-control-h-compact);
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--ac-radius-btn);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.accounting-yield-dist-tab-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.accounting-yield-dist-tab:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .accounting-yield-dist-tab:not(.accounting-yield-dist-tab-active):not(:disabled):hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
 }
 
 /* 收益率区间分布图（预估收益视图）：图例方点 + 堆叠柱 + 轴/标签（文字 token，非系列色） */
@@ -4018,21 +4702,31 @@ details[open]>.accounting-collapsible-head::before {
   font-size: var(--font-ui-smaller);
 }
 
-.accounting-trend-info-bucket {
-  font-weight: 600;
-  font-size: var(--font-ui-small);
-}
-
 .accounting-trend-info-cells {
   display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
+  /* 三格间距对齐上方三数字卡（.accounting-stat-cards gap 8px） */
+  gap: 8px;
+  /* 三格一行放完（标签上/值下后每格变窄，不再换行）；金额极端长时宁可比换行紧凑 */
+  flex-wrap: nowrap;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .accounting-trend-info-cell {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
+  /* 标签在上、数值在下（原同行 inline 排列三格放不下会换行）；
+     区块卡样式参考上方收支结余三数字卡：描边圆角块 + 居中 + 等宽；
+     底色用 primary 与容器 secondary 区分层级。净值趋势明细格同用此基类（样式一致）。 */
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  align-items: center;
+  text-align: center;
+  min-width: 0;
+  padding: 6px 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
 }
 
 .accounting-trend-info-cell-label {
@@ -4043,6 +4737,21 @@ details[open]>.accounting-collapsible-head::before {
 .accounting-trend-info-cell-value {
   font-variant-numeric: tabular-nums;
   font-size: var(--font-ui-small);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* 明细卡可点（下钻该桶流水，与分类条 clickable 同模式）：手型 + hover 反馈；触屏按压靠 :active */
+.accounting-trend-info-cell-link {
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+.accounting-trend-info-cell-link:hover,
+.accounting-trend-info-cell-link:active {
+  background: var(--background-modifier-hover);
 }
 
 .accounting-trend-info-income .accounting-trend-info-cell-value {
@@ -4057,6 +4766,12 @@ details[open]>.accounting-collapsible-head::before {
 .accounting-trend-hit {
   fill: transparent;
   cursor: pointer;
+}
+
+/* 点中列高亮常驻（明细行已无月份标签，这是「点了哪根柱」的唯一指示）；
+   active-hover 比 hover 档更深一档，避免悬停其他列时与选中态混淆；旧版 token 缺失回退 hover 档 */
+.accounting-trend-hit-active {
+  fill: var(--background-modifier-active-hover, var(--background-modifier-hover));
 }
 
 @media (hover: hover) {
@@ -4335,14 +5050,22 @@ details[open]>.accounting-collapsible-head::before {
   color: var(--text-normal);
 }
 
+/* 汇率行改网格：代码｜1 =｜rate｜date｜动作（在用/删除）五列模板跨行严格对齐。
+   flex 布局下 rate/date 弹性基数不同（3.5rem vs 8rem）导致两列宽度永远不等；
+   date 略宽（1.2fr）适配日期串长度。窄屏由 minmax(0,1fr) 允许压缩。 */
+.accounting-settings-modal .accounting-currency-rate-row {
+  display: grid;
+  grid-template-columns: 4rem auto minmax(0, 1fr) minmax(0, 1.2fr) 4em;
+  align-items: center;
+  gap: 4px;
+}
+
 .accounting-settings-modal .accounting-currency-rate {
-  flex: 1 1 3.5rem;
-  min-width: 3.5rem;
+  min-width: 0;
 }
 
 .accounting-settings-modal .accounting-currency-date {
-  flex: 1 1 8rem;
-  min-width: 8rem;
+  min-width: 0;
 }
 
 /* 行内按钮公共样式 */
@@ -4384,14 +5107,21 @@ details[open]>.accounting-collapsible-head::before {
   color: var(--text-muted);
 }
 
-/* 币种行删除钮的颜色由统一 .accounting-ledger-delete danger ghost 规则给出
-  （见上方 :is(...) .accounting-ledger-delete），此处只保留尺寸/形状（L3046 公共样式），
-   不再单独覆盖红底白字——与其它容器删除钮视觉统一。 */
+/* 币种行删除钮颜色走各容器 button 基线（中性灰）——原 danger ghost 统一规则已按
+  2026-12-22 用户裁定撤除（见上方 .accounting-ledger-delete 注），此处只保留尺寸/形状。 */
 
 /* 在线刷新区域：与上方内容分隔 */
 .accounting-currency-online {
   padding: var(--ac-card-pad-y) var(--ac-card-content-x);
   border-top: 1px solid var(--background-modifier-border);
+}
+
+/* 在线刷新行右侧按钮组：变更史 / 刷新汇率成组贴右，与左侧设置项拉开 */
+.accounting-currency-online-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ac-gap-sm);
+  margin-left: auto;
 }
 
 .accounting-currency-online-row,
@@ -4412,12 +5142,17 @@ details[open]>.accounting-collapsible-head::before {
   margin-left: auto;
 }
 
-/* 启动设置行：在卡片 body 内用卡片 body 外缘 token 控制上下/左右留白，
-   checkbox/文字/按钮同一行垂直居中；窄屏允许按钮换到下一行。 */
+/* 启动设置行：与语言行同构——文字左、checkbox 贴右（与 select 同轴线）；
+   行间细分隔线（与 ledger-item 分隔线同款），卡片三行形成统一节奏。 */
 .accounting-startup-toggle {
   margin-block: auto;
-  padding: var(--ac-card-pad-y) var(--ac-card-pad-x);
+  /* 抵消共享规则 .accounting-settings-row+.accounting-settings-row 的 8px margin：
+     行间已有 border-top 分隔线，间距只由两侧行 pad-y 提供（8/8 对称） */
+  margin-top: 0;
+  /* 本卡三行统一 8px 上下留白：select 30px 高使语言行整行偏厚，收紧行距向开关行靠拢 */
+  padding: var(--ac-gap-md) var(--ac-card-pad-x);
   align-items: center;
+  border-top: 1px solid var(--background-modifier-border);
 }
 
 .accounting-startup-toggle-label {
@@ -4427,12 +5162,131 @@ details[open]>.accounting-collapsible-head::before {
 /* 语言切换行：与同卡片「启动开关」行同款自留白 + label 占宽，select 触发器靠右对齐；
    两行视觉一致（accounting-ledger-list 卡片 body 无横向 padding，行需自留白）。 */
 .accounting-language-row {
-  padding: var(--ac-card-pad-y) var(--ac-card-pad-x);
+  padding: var(--ac-gap-md) var(--ac-card-pad-x);
   align-items: center;
+}
+
+/* 语言 select 降高：标准紧凑档 30px 使整行明显厚于开关行，本卡收为 26px（仅此卡作用域） */
+.accounting-language-row select.accounting-ledger-input {
+  height: 26px;
 }
 
 .accounting-language-label {
   flex: 1 1 auto;
+}
+
+/* 「语言与启动」卡底部动作行：全宽次级钮（backup 卡按钮行同款），上方以分隔线区隔设置项；
+   上下留白随本卡三行统一收为 8px（覆盖共享 .accounting-ledger-card-actions 的 12px）。 */
+.accounting-general-actions {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--ac-gap-md) var(--ac-card-pad-x);
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.accounting-general-actions button {
+  width: 100%;
+}
+
+/* 汇率自动刷新间隔步进（每 [− 7 +] 天）：±按钮与数值盒尺寸对齐 --ac-control-h-compact，
+   数值 tabular-nums 防加減时抖动；随勾选态整组置灰（--disabled 由 JS toggle）。 */
+.accounting-rate-freq {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ac-gap-sm);
+}
+
+.accounting-rate-freq-btn {
+  width: 26px;
+  height: var(--ac-control-h-compact);
+  padding: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-btn);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.accounting-rate-freq-val {
+  min-width: 2ch;
+  text-align: center;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+  font-variant-numeric: tabular-nums;
+}
+
+.accounting-rate-freq--disabled .accounting-rate-freq-btn {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.accounting-rate-freq--disabled .accounting-rate-freq-val {
+  color: var(--text-muted);
+}
+
+@media (hover: hover) {
+  .accounting-rate-freq-btn:hover {
+    background: var(--background-modifier-hover);
+  }
+}
+
+/* 汇率变更史弹窗（RateHistoryModal）：条目卡片列表，时间+来源一行、下方逐币种「旧 → 新」。 */
+.accounting-rate-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ac-gap-sm);
+  margin: var(--ac-gap-md) 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.accounting-rate-history-item {
+  padding: var(--ac-gap-sm) 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-input);
+}
+
+.accounting-rate-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ac-gap-md);
+  margin-bottom: 2px;
+}
+
+.accounting-rate-history-time {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.accounting-rate-history-src {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+
+.accounting-rate-history-change {
+  display: flex;
+  gap: var(--ac-gap-md);
+  font-size: var(--font-ui-small);
+}
+
+.accounting-rate-history-cur {
+  min-width: 4ch;
+  color: var(--text-muted);
+}
+
+.accounting-rate-history-delta {
+  font-variant-numeric: tabular-nums;
+}
+
+.accounting-rate-history-empty {
+  padding: 24px 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
 }
 
 /* 设置页密集操作：独立主按钮复用 secondary 配色，但尺寸降到紧凑档，和设置页其他动作按钮一致。 */
@@ -4574,7 +5428,7 @@ details[open]>.accounting-collapsible-head::before {
 /* 视图容器：二级 tab 栏正下方首个内容块留 8px（与原报表页 .accounting-stat-cards 的离顶口径一致），
    且不影响同页其它视图。 */
 .accounting-yield-view {
-  padding-top: 8px;
+  padding-top: 4px; /* 三 tab 头部卡离顶减半统一（原 8px） */
 }
 
 .accounting-yield-note {
@@ -4584,14 +5438,17 @@ details[open]>.accounting-collapsible-head::before {
 }
 
 /* 表格容器：表头 + 合并组头 + 明细行同处一个 display:table，跨行/跨组列宽一致、纵向对齐
-   （每行是 table-row、每格是 table-cell；账户列 width:100% 吃满剩余宽度，数字列按内容宽度右对齐）。
+   （每行是 table-row、每格是 table-cell；数字三列按表头格显式宽度、账户列吃全部剩余宽度）。
+   列宽用 fixed 分配（2026-12-18）：原 auto 布局下账户列 min-content 被最长 nowrap 名称行顶高，
+   资产表（长名+大额）超出容器后最右「预估年」列被滚动体 overflow-x:hidden 裁掉（负债表短名
+   无感，用户实测）；fixed 后数字列恒完整、名称超宽走省略号，资产/负债两表列宽亦跨表一致。
    border-collapse 用 separate（+ spacing 0）而非 collapse：collapse 下单元格边框由表格统一绘制，
    不随 sticky 定位移动（表头吸顶时底线留在原位穿帮）；本表只有各行的单侧 border-bottom、无相邻边
    可合并，separate 与 collapse 视觉无差。 */
 .accounting-yield-table {
   display: table;
   width: 100%;
-  table-layout: auto;
+  table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
 }
@@ -4611,7 +5468,8 @@ details[open]>.accounting-collapsible-head::before {
 
 .accounting-yield-cell-account {
   text-align: left;
-  width: 100%;
+  /* fixed 布局：唯一未声明宽度的列吃全部剩余空间（原 width:100% 是 auto 布局写法） */
+  width: auto;
 }
 
 .accounting-yield-cell-principal,
@@ -4622,12 +5480,23 @@ details[open]>.accounting-collapsible-head::before {
   font-variant-numeric: tabular-nums;
 }
 
+/* fixed 布局列宽声明（表头格生效，em 随表头字号缩放）。预算按 fmtBaseInt 千分位整数
+   ≈0.55em/字 + 左右 padding 16px 留余：本金 6.5em 容到「12,345,678」（合计行最大额；
+   ≤400px 整列隐藏）、利率 4em 到「10.50%↑」、预估年 5.5em 到「+123,456」；
+   超预算数字裁右缘（接受——换数字三列恒可见）。 */
+.accounting-yield-cell-principal {
+  width: 6.5em;
+  color: var(--text-muted);
+}
+
 .accounting-yield-cell-rate {
+  width: 4em;
   color: var(--text-muted);
 }
 
 .accounting-yield-cell-amount {
-  font-weight: 600;
+  width: 5.5em;
+  font-weight: 400;
 }
 
 .accounting-yield-cell-amount-income {
@@ -4638,43 +5507,78 @@ details[open]>.accounting-collapsible-head::before {
   color: #dc2626;
 }
 
-/* 表头行：小号 muted 标签 + 底分隔线；**吸顶**——滚动到顶后固定在二级视图 tab 栏
+/* 表头行：深底色（slate-600）+ 浅色文字，醒目版兼作排序点击热区；**吸顶**——滚动到顶后固定在二级视图 tab 栏
    （.accounting-settings-tabs，sticky top:0 + 不透明底 + z-index 5）正下方。
    sticky 打在单元格上（display:table-cell，等价 th 吸顶的跨浏览器手法；打在 table-row 上
    WebKit 支持不稳），四格同 top 即成整行；top 走 `--accounting-report-tabs-h`（当前无 JS 赋值、
-   兜底 0px 即正确：tab 栏挂在滚动容器之外，0 就是紧贴它的下沿）。吸顶期间底色必须不透明，
-   遮住滚过的组头/明细行；z-index 低于 tab 栏，自身高于普通行（sticky 属定位元素本就在上，
+   兜底 0px 即正确：tab 栏挂在滚动容器之外，0 就是紧贴它的下沿）。底色定值深板岩（插件语义色
+   均为定值 hex 的同款写法），明暗主题都成立且天然不透明，遮住滚过的组头/明细行；
+   z-index 低于 tab 栏，自身高于普通行（sticky 属定位元素本就在上，
    显式给值与月份头 .accounting-month-head 同约定）。sticky 约束矩形是整个表格——表格滚出
    视口时表头随之释放（与 HTML 表 th 吸顶同语义）。 */
 .accounting-yield-head .accounting-yield-cell {
   position: sticky;
   top: var(--accounting-report-tabs-h, 0px);
   z-index: 2;
-  background: var(--background-primary);
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-  font-weight: 600;
-  padding-top: 2px;
-  padding-bottom: 5px;
-  border-bottom: 1px solid var(--background-modifier-border);
-}
-
-/* 合并账户组头（非可点，区别于明细行）：底色弱化 + 组间分割线，本金合计/加权年化/净年金额各入本列对齐 */
-.accounting-yield-group .accounting-yield-cell {
+  background: #475569;
+  color: #f1f5f9;
   font-size: var(--font-ui-small);
   font-weight: 600;
-  background: color-mix(in srgb, var(--background-modifier-border) 25%, transparent);
+  padding-top: 4px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #334155;
+}
+
+/* 表头可点排序（与桌面端同交互）：点列切排序键、同列再点反向。箭头仅活动列可见
+   （非活动列 visibility:hidden 占位，防列切换时表头宽度跳动）；触屏无 hover，不设 hover 态。 */
+.accounting-yield-head .accounting-yield-cell-sort {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.accounting-yield-sort-arrow {
+  font-size: 10px;
+  margin-left: 2px;
+  color: inherit; /* 深底上跟文字同色（浅色），弱化用透明度 */
+  opacity: 0.75;
+}
+
+.accounting-yield-sort-arrow:not(.accounting-yield-sort-arrow-active) {
+  visibility: hidden;
+}
+
+/* 合并账户组头：普通字重 + 组间分割线（底色已去——2026-12-18 用户裁定；层级靠 ❖/◇ 图标与
+   分割线表达），本金合计/加权年化/净年金额各入本列对齐；**行高与明细行统一**（44px）——
+   两表（收益/费息）行高一致。数字格仍垂直居中（与明细行数字同一水平视线）；名称格例外，
+   见下行 top 对齐规则。 */
+.accounting-yield-group .accounting-yield-cell {
+  height: 44px;
+  font-size: var(--font-ui-small);
+  font-weight: 400;
   padding-top: 6px;
   padding-bottom: 4px;
   border-bottom: 1px solid var(--background-modifier-border);
 }
 
-/* 拆表标题（资产（收益）/ 负债（费息））：表上方小节标签，弱化加粗 */
-.accounting-yield-table-title {
-  margin: 10px 0 2px;
-  font-size: var(--font-ui-small);
-  font-weight: 600;
-  color: var(--text-muted);
+/* 组行（❖ 合并头 / ◇ 独立直出）账户列：零左距（图标顶表格左缘，表头/明细行维持 8px）+
+   **名称顶距与明细行一致**——明细行名称行顶 = padding-top 3px（.accounting-yield-item
+   .accounting-yield-cell），改 top + padding-top 3px 全表名称同一顶距（数字格不受影响，
+   仍走上行居中规则）。2026-12-19 起 ❖ 组头与 ◇ 独立行同为两行内容（第二行 = 合标/RL 徽章），
+   padding-bottom 同步收 3px，行高与明细行精确同 44px。 */
+.accounting-yield-group .accounting-yield-cell-account {
+  vertical-align: top;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-left: 0;
+}
+
+/* 两表分隔线（资产/负债两表均无标题行，替代原「负债（费息）」标题的分隔职责）：dashed 弱化，
+   与各行实线 border-bottom 区分（示意「换区」而非「换行」）；上距前表合计行、下留负债表头呼吸位，
+   两侧缩进 2px 与表格内容边距对齐。 */
+.accounting-yield-table-divider {
+  margin: 12px 2px 6px;
+  border-top: 1px dashed var(--background-modifier-border);
 }
 
 /* 表合计行：加粗、列对齐同表（年金额格沿用 -income/-cost 着色）；分隔线取上一行
@@ -4686,12 +5590,32 @@ details[open]>.accounting-collapsible-head::before {
   padding-bottom: 2px;
 }
 
-/* 明细行：只读密度（小字号/密行距），比组头细 */
+/* 明细行：只读密度，比组头细；**行高统一固定**——两行各锁固定高（名称行 18px、标签行 18px + 上距 2px，
+   容器空时也占位），行行等高（内容约 38px + 上下 padding 6px = 44px）；账户列与表头左缘对齐。 */
 .accounting-yield-item .accounting-yield-cell {
-  font-size: var(--font-ui-smaller);
+  height: 44px;
+  font-size: var(--font-ui-small);
   padding-top: 3px;
   padding-bottom: 3px;
   border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.accounting-yield-item .accounting-yield-name {
+  height: 18px;
+  /* 名称超宽截断（省略号）不折行——折行会侵入第二行标签区重叠（行高已锁两行，2026-12-18 用户裁定） */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.accounting-yield-item .accounting-yield-badges {
+  height: 18px;
+}
+
+/* 第二行行首隐形图标占位：与第一行图标同字形同字号但 visibility:hidden，撑出与名称文字
+   对齐的左缩进（不用固定 px，随字体天然精确） */
+.accounting-yield-indent-ghost {
+  visibility: hidden;
 }
 
 /* 末行（最后一项）去底分隔线 */
@@ -4699,28 +5623,80 @@ details[open]>.accounting-collapsible-head::before {
   border-bottom: none;
 }
 
-/* 「（合并）」标注：组头内嵌弱化（.accounting-yield-name gap 已留距） */
+/* 合并账户名称后缀「（合）」标注——概况合行（.accounting-merged-name-tag）与预估收益合并组头
+   （.accounting-yield-merged）共用一条声明（2026-12-18 用户裁定两页统一为弱化小字）；
+   10px muted 组头内嵌弱化（margin-left 替代原 flex gap），间距 2px（用户裁定偏紧） */
+.accounting-merged-name-tag,
 .accounting-yield-merged {
   font-size: 10px;
   font-weight: 400;
   color: var(--text-muted);
+  margin-left: 2px;
 }
 
+/* 预估收益组头的「（合）」已排进第二行 .accounting-yield-badges（flex gap 4px 管间距）：
+   去行内 margin 防与 gap 叠加；概况页合行仍在行内流式排布，继续用上面的 2px */
+.accounting-yield-badges .accounting-yield-merged {
+  margin-left: 0;
+}
+
+/* 名称行：行内流式布局（图标/名称/徽章/括注连排）。
+   勿改回 flex+wrap——flex 项收缩下限是 min-content，CJK 无断词空格 ≈ 单字宽，
+   宽度一紧名称就被压成逐字换行、图标独占一行（2026-12-18 实测踩坑）。
+   折行也不再放行（fixed 布局后账户列变窄）：组头/明细行名称一律单行省略号截断
+   （组头规则见下，明细行规则见 .accounting-yield-item）——44px 行高锁死，折行必竖裁。 */
 .accounting-yield-name {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
+  line-height: 1.4;
 }
 
+/* 组头名称行锁单行：fixed 布局收窄账户列后防连排名称折行破 44px 行高（与明细行同口径） */
+.accounting-yield-group .accounting-yield-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 收益页行内图标（❖/◆/◈/◇）：统一按 --font-ui-small 的 0.85 计（不写 em——em 随所在行
+   字号缩放；2026-12-18 明细行字号升到 small 后全表行字号统一，基准随之换 small） */
 .accounting-yield-indent {
   color: var(--text-faint);
+  font-size: calc(var(--font-ui-small) * 0.85);
+}
+
+/* 收益页明细行主账户 ◆：灰色（同概况页父级 ◆，公共 token --accounting-parent-icon-color） */
+.accounting-yield-indent-main {
+  color: var(--accounting-parent-icon-color);
+}
+
+/* 收益页子账户 ◈：黑色（公共 token --accounting-child-icon-color；空心字形同款 text-stroke 增粗） */
+.accounting-yield-indent-child {
+  color: var(--accounting-child-icon-color);
+  -webkit-text-stroke: 0.4px currentColor;
+}
+
+/* 收益页独立账户 ◇：黑色（公共 token --accounting-regular-icon-color；空心字形同款 text-stroke 增粗） */
+.accounting-yield-indent-regular {
+  color: var(--accounting-regular-icon-color);
+  -webkit-text-stroke: 0.4px currentColor;
+}
+
+/* 收益页组头 ❖：黑色（同概况合行，公共 token --accounting-merged-icon-color） */
+.accounting-yield-indent-merged {
+  color: var(--accounting-merged-icon-color);
+}
+
+/* 结构兜底（兼容旧 main.js DOM）：组行（❖ 合并头/◇ 独立行）名称行首的图标走合并 token——
+   旧版 main.js 里组头 ❖ 挂的是 -main 类（灰），按「组行首图标」结构选择器纠正；新版已走
+   -merged 类，此规则与之同色不冲突。明细行 ◆ 在 .accounting-yield-item 下不受影响。 */
+.accounting-yield-group .accounting-yield-name .accounting-yield-indent-main {
+  color: var(--accounting-merged-icon-color);
 }
 
 .accounting-yield-maturity {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: var(--radius-pill, 999px);
+  white-space: nowrap;
 }
 
 .accounting-yield-maturity-soon {
@@ -4733,19 +5709,20 @@ details[open]>.accounting-collapsible-head::before {
   color: #dc2626;
 }
 
+/* R/L 等级：纯 muted 小字（2026-12-18 去胶囊底色降噪；到期日文字已撤，仅剩「即将到期/已到期」
+   告警胶囊见 .accounting-yield-maturity） */
 .accounting-yield-risk-level {
   font-size: 10px;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill, 999px);
-  background: rgba(100, 116, 139, 0.12);
   color: var(--text-muted);
-  margin-left: 4px;
 }
 
-.accounting-yield-sub {
-  margin-top: 1px;
-  font-size: 10px;
-  color: var(--text-muted);
+/* 名称行下方第二行标签排（RL 徽章 + 到期 badge）：flex + gap 排布，替代原行内 margin 间距 */
+.accounting-yield-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
 }
 
 /* 窄屏兜底：放不下四列时折叠本金列（收益率/预估年金额恒完整），账户列吃满剩余宽度 */
@@ -4761,8 +5738,10 @@ details[open]>.accounting-collapsible-head::before {
 .accounting-plan-summary {
   border: 1px solid var(--background-modifier-border);
   border-radius: 12px;
-  padding: 12px 14px;
-  margin-bottom: 10px;
+  padding: 14px 16px; /* 对齐概况/预估收益 hero 口径（原 12px 14px） */
+  /* 离顶 4px（三 tab 减半统一）、离下 8px */
+  margin-top: 4px;
+  margin-bottom: 8px;
   background: var(--background-secondary);
   background: linear-gradient(135deg,
       color-mix(in srgb, var(--color-green) 32%, var(--background-secondary)),
@@ -4784,11 +5763,6 @@ details[open]>.accounting-collapsible-head::before {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
 }
-.accounting-plan-progress-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
 .accounting-plan-nums {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
@@ -4806,6 +5780,7 @@ details[open]>.accounting-collapsible-head::before {
 }
 .accounting-plan-progress {
   height: 6px;
+  margin-top: 10px; /* 直接跟在三格数字下（原「总进度」文字行撤除后由本行撑开间距） */
   border-radius: 999px;
   background: var(--background-modifier-border);
   overflow: hidden;
@@ -4929,11 +5904,15 @@ details[open]>.accounting-collapsible-head::before {
   font-size: var(--font-ui-small);
   padding: 2px 6px;
   border: 1px solid var(--background-modifier-border);
-  border-radius: 999px;
+  /* 圆角方框对齐概况页金额块（.accounting-row-amount 6px），撤全胶囊（999px）——
+     两页金额块形状统一（2026-12-18 用户裁定）；保留 1px 边框与中性底，与概况页
+     只读金额（accent 淡染无边框）区隔「目标可点改」语义 */
+  border-radius: 6px;
   color: var(--text-muted);
   background: var(--background-secondary);
-  /* 贴近卡片右缘：抵消容器行内边距（组头 8px、账户行 14px），统一收到 4px + 2px 间隔 */
-  margin-right: -8px;
+  /* 贴近卡片右缘：抵消容器行内边距（组头 8px、账户行 14px），负 margin 收编留白；
+     右缘留 1px 边距不贴死卡片边框（2026-12-18 用户裁定，组头 0→1px、账户行 6→7px） */
+  margin-right: -7px;
 }
 /* 目标占总余额百分比：灰色弱化（跟随 muted，比目标金额更淡一档）；margin-left 拉开与目标金额的间距 */
 .accounting-plan-target-chip .accounting-plan-target-pct {
@@ -4941,7 +5920,7 @@ details[open]>.accounting-collapsible-head::before {
   font-size: var(--font-ui-smaller);
   margin-left: 5px;
 }
-/* 账户行目标胶囊弱化：小一号字号（ui-smaller，与实际/差额同档），弱于分组头的整组目标胶囊 */
+/* 账户行目标金额块弱化：小一号字号（ui-smaller，与实际/差额同档），弱于分组头的整组目标金额块 */
 .accounting-plan-target-chip--sm {
   font-size: var(--font-ui-smaller);
 }
