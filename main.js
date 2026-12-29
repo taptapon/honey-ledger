@@ -10676,7 +10676,9 @@ var EntryModal = class extends InstantCloseModal {
         this.renderSettleRow(top);
       }
     }
-    const noteRow = bot.createDiv({ cls: "accounting-entry-row" });
+    const noteRow = (showCatGrid ? bot : top).createDiv({
+      cls: `accounting-entry-row${showCatGrid ? "" : " accounting-entry-note-row-fill"}`
+    });
     noteRow.createEl("label", { text: t("entry.field.note"), cls: "accounting-entry-label" });
     const noteTextarea = noteRow.createEl("textarea", { cls: "accounting-entry-input accounting-entry-textarea" });
     noteTextarea.value = s.note;

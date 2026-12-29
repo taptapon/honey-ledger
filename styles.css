@@ -76,6 +76,19 @@
   box-shadow: var(--ac-focus-ring);
 }
 
+/* 输入类控件聚焦：accent 边框 + 同色内描边，替代外扩光晕。
+   Why：上面规则的注释「移动端不触发 :focus-visible」对文本控件不成立——Safari/WKWebView
+   对可编辑控件聚焦一律匹配（2026-12-29 用户实报「高亮缺边」）。表单区输入框贴容器边
+   （金额框顶贴 tab 栏、字段框左右贴 fields 边缘），3px 外扩环被 overflow:hidden /
+   overflow-y:auto 容器裁出缺边高亮；内描边零占位、永不被裁，焦点指示与卡片式边框语言
+   也更统一。button 保留外环（键盘焦点可达性，移动触屏不触发）。同特异性 (0,2,1) 置后覆盖
+   input/select/textarea；inline-text 与 datefield-native 的置空特例特异性更高，不受影响。 */
+:is(.accounting-fullscreen, .accounting-sub-modal, .accounting-detail-sheet) :is(input, select, textarea):focus-visible {
+  outline: none;
+  border-color: var(--interactive-accent);
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
+}
+
 /* 记一笔表单：flex 列布局（类型 tab 固定顶部 → 字段区三段：top 金额/账户固定 → scroll 分类宫格唯一
    滚动区 → bottom 备注/时间固定 → 错误条 → 底部常驻 dock）。
    contentEl 自身不滚动（overflow:hidden），唯一滚动发生在分类宫格块内部（.accounting-entry-cat-grid）。 */
@@ -800,6 +813,48 @@
   overflow-y: auto;
   line-height: 1.5;
   field-sizing: fixed;
+}
+
+/* 转账/借贷（无分类宫格）：top-fill 容器转 flex 纵排——它此前只是普通 block（overflow-y:auto），
+   行上的 flex:1 在其中不参与弹性分配（2026-12-29 首版失效根因）。转 flex 后备注行升格为
+   弹性行吃掉中段空白；其余行（金额/账户/提示等）锁 flex-shrink:0 保持内容高不被挤压。
+   收支页不进此容器（走 fields-scroll），不受影响。 */
+.accounting-entry-fields-top.accounting-entry-fields-top-fill {
+  display: flex;
+  flex-direction: column;
+}
+
+.accounting-entry-fields-top-fill > *:not(.accounting-entry-note-row-fill) {
+  flex-shrink: 0;
+}
+
+/* 备注行：flex:1 拉伸 + align-items:stretch（覆盖 .accounting-entry-row 的 center）；
+   min-height 保底一行（容器内容超高时备注行最多压到单行高，不消失）。 */
+.accounting-entry-row.accounting-entry-note-row-fill {
+  flex: 1 1 auto;
+  min-height: calc(var(--ac-control-h) + 6px);
+  align-items: stretch;
+}
+
+/* textarea 覆盖固定高度三件套（height/max-height 由上方规则 !important 锁定，
+   此处同 !important + 更晚 + 更高特异性胜出）随行拉伸，框内仍 overflow-y 滚动。 */
+.accounting-entry-row.accounting-entry-note-row-fill .accounting-entry-textarea {
+  height: auto !important;
+  max-height: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: var(--ac-control-h);
+}
+
+/* 行首「备注」标签块：label 基础规则有显式 height（--ac-control-h）锁高、stretch 拉不动，
+   解放为随行拉伸 + flex 文字居中——照抄分类宫格行「分类」标签的先例（.accounting-entry-cat-row
+   .accounting-entry-label：height:auto + flex 居中），两大行（备注/分类）标签行为两端一致。
+   底色保持 label 基础规则的主底色（分类行是次底色配宫格卡，此处不改）。 */
+.accounting-entry-row.accounting-entry-note-row-fill .accounting-entry-label {
+  height: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* 保存键：键区右侧动作列中段、占两份高（flex:2，与两侧 aux 1:2:1）——避免拉成竖条；
