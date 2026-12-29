@@ -16102,10 +16102,11 @@ var AccountingPlugin = class extends import_obsidian26.Plugin {
     await this.loadSettings();
     initLogger(this.app.vault);
     this.addSettingTab(new AccountingNativeSettingTab(this.app, this));
-    this.addCommand({ id: "open-diaglog", name: t("cmd.diaglog"), callback: () => new DiagLogModal(this.app).open() });
+    this.addCommand({ id: "open-diaglog", name: t("cmd.diaglog"), icon: "scroll-text", callback: () => new DiagLogModal(this.app).open() });
     this.addCommand({
       id: "open",
       name: t("cmd.open"),
+      icon: "coins",
       callback: () => this.openEntryFresh()
     });
     this.addRibbonIcon("coins", t("cmd.open"), () => this.openEntryFresh());
