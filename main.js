@@ -9926,12 +9926,12 @@ function recurringRuleSummary(s, fmtDate) {
   return parts.join(" \xB7 ");
 }
 var RecurringEditModal = class extends InstantCloseModal {
-  constructor(app, schedule, onOff, onCloseCb) {
+  constructor(app, schedule, onOff, onCloseCb, suggestedName) {
     super(app);
     this.schedule = schedule;
     this.onOff = onOff;
     this.onCloseCb = onCloseCb;
-    this.draft = { ...schedule };
+    this.draft = { ...schedule, name: schedule.name.trim() || suggestedName?.trim() || "" };
   }
   /** 草稿：浅拷贝共享 schedule（字段全为原始值，无嵌套引用）。 */
   draft;
@@ -9993,6 +9993,10 @@ var RecurringEditModal = class extends InstantCloseModal {
     const cancel = footer.createEl("button", { text: t("common.cancel"), cls: "accounting-btn accounting-btn-secondary" });
     cancel.onclick = () => this.close();
     const done = footer.createEl("button", { text: t("entry.recurringDone"), cls: "accounting-btn accounting-btn-primary" });
+    done.disabled = !this.draft.name.trim();
+    nameInput.addEventListener("input", () => {
+      done.disabled = !this.draft.name.trim();
+    });
     done.onclick = () => {
       this.confirmed = true;
       Object.assign(this.schedule, this.draft);
@@ -10283,20 +10287,18 @@ var EntryModal = class extends InstantCloseModal {
     });
   }
   /** 时间行「重复」开关点击（以及周期账 create/edit 模式进入时自动调用）：统一进入周期账规则
-   *  编辑弹窗（草稿制：确认才写回、取消丢弃）。未开启时先置开启再弹；已开启时直接弹——**不**
-   *  直接切回不重复。锁定模式（create/edit）不渲染「删除」——规则删除只在设置页列表做。
-   *  关窗回调重渲染主表单；若本次是从关闭态进入且最终**未确认**（取消/Escape），则连开启态
-   *  一起收回——取消的结果 = 回到进入前的「不重复」。
+   *  编辑弹窗（草稿制：确认才写回、取消丢弃）。**零无效重建时序（2026-12-29）**：打开只置
+   *  repeatOn 标志、不重绘主表单（弹窗盖着，时间行显示关窗后再说；先重绘会挤压弹窗滑上动画
+   *  首帧）；取消 = repeatOn 转一圈回到进入前值、主表单从未变过 → 不重绘零开销即时恢复；
+   *  确认/删除显示真的要变（摘要 ↔ datetime）才重建一次。锁定模式（create/edit）不渲染
+   *  「删除」——规则删除只在设置页列表做。
    *  「应用」= **保存当前已填内容并留在本页**（2026-12-22 定稿）：确认回调走 submitRecurring(true)
    *  落盘整条规则（模板字段按当前表单值），但不重开设置页、不关窗——用户可继续编辑金额/账户等，
    *  改完再按主表单「保存」收尾（完整提交 + 回设置页）。校验不过走其既有兜底：报错定位字段、
    *  规则名空自动重弹本编辑窗。 */
   openRecurringEdit() {
     const wasOff = !this.repeatOn;
-    if (wasOff) {
-      this.repeatOn = true;
-      this.rerender();
-    }
+    if (wasOff) this.repeatOn = true;
     const locked = this.recurringMode !== "none";
     new RecurringEditModal(
       this.app,
@@ -10306,15 +10308,35 @@ var EntryModal = class extends InstantCloseModal {
         this.rerender();
       },
       (confirmed) => {
-        if (!confirmed && wasOff) this.repeatOn = false;
-        if (locked && confirmed) {
+        if (!confirmed) {
+          if (wasOff) this.repeatOn = false;
+          return;
+        }
+        if (locked) {
           this.rerender();
           void this.submitRecurring(true);
           return;
         }
         this.rerender();
-      }
+      },
+      // 名称空时预填建议名（周期+金额+账户/对方），人工可改；既有规则名不覆盖
+      this.schedule.name.trim() ? void 0 : this.suggestRecurringName()
     ).open();
+  }
+  /** 周期账规则默认名（名称空时预填弹窗输入框，人工可改）：「支出·招商银行·每月 ¥100」式。
+   *  顺序 = 类型·主体·周期 金额（2026-12-29 用户裁定调优）：规则列表先读到「什么类型、谁」，
+   *  频率与金额垫后；类型恒在（用户裁定）。辨识主体按类型取：借贷对方 > 转出账户 > 本方账户
+   *  （新增未保存对方用其暂存名）；金额无效/主体缺失时逐级降级，最简退到「支出·每月 ¥100」。 */
+  suggestRecurringName() {
+    const s = this.state;
+    const periodLabel = t(`entry.periodValue.${this.schedule.period}`);
+    const typeLabel = t(`tx.type.${s.type}`);
+    const res = evaluateAmount(s.amount);
+    const amt = res.ok && res.value > 0 ? formatMoney(round2(res.value), this.amountCurrency()) : "";
+    const whoId = s.type === "loan" ? s.person : s.type === "transfer" ? s.fromAccount : s.account;
+    const whoName = whoId ? this.accounts.find((a) => a.id === whoId)?.name ?? (s.type === "loan" ? this.newPersonName : "") : "";
+    const subject = whoName ? `\xB7${whoName}` : "";
+    return `${typeLabel}${subject}\xB7${periodLabel}${amt ? ` ${amt}` : ""}`;
   }
   renderTypeButtons() {
     this.typeRow.empty();
