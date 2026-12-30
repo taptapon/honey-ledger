@@ -3377,6 +3377,37 @@ function canMergeAccount(from, to) {
   return from.currency === to.currency && !to.parentAccountId;
 }
 
+// ../../packages/core/src/openingBalance.ts
+function tsMs3(ts2) {
+  const t2 = Date.parse(ts2);
+  return Number.isNaN(t2) ? 0 : t2;
+}
+function touchesAccount2(tx, accountId) {
+  return accountDelta(tx, accountId) !== 0;
+}
+function planConvertAdjustToOpeningBalance(accounts, transactions, txId, adjustCategoryName) {
+  const tx = transactions.find((t2) => t2.id === txId);
+  if (!tx) return null;
+  if (tx.type !== "expense" && tx.type !== "income") return null;
+  const isAdjust = tx.category === adjustCategoryName || tx.note?.startsWith(adjustCategoryName) === true;
+  if (!isAdjust) return null;
+  if (!tx.account) return null;
+  const account = accounts.find((a) => a.id === tx.account);
+  if (!account) return null;
+  const targetMs = tsMs3(tx.ts);
+  for (const other of transactions) {
+    if (other.id === tx.id) continue;
+    if (!touchesAccount2(other, account.id)) continue;
+    if (tsMs3(other.ts) <= targetMs) return null;
+  }
+  const delta = accountDelta(tx, account.id);
+  return {
+    accountId: account.id,
+    openingBalance: round2(account.openingBalance + delta),
+    previousOpeningBalance: round2(account.openingBalance)
+  };
+}
+
 // ../../packages/core/src/expectedYield.ts
 var RATE_BUCKET_EDGES = [-8, -6, -4, -2, -1, 0, 1, 2, 4, 6, 8];
 function levelBucketStats(items, levels, levelOf) {
@@ -4128,6 +4159,10 @@ var zh = {
   "txDetail.settlementCopyBlock": "\u6536\u6B3E/\u8FD8\u6B3E\uFF08\u7ED3\u6E05\uFF09\u6D41\u6C34\u8BF7\u5728\u684C\u9762\u7AEF\u590D\u5236\uFF0C\u79FB\u52A8\u7AEF\u6682\u4E0D\u652F\u6301\u3002",
   "txDetail.deleteConfirm": "\u786E\u5B9A\u8981\u5220\u9664\u8FD9\u6761\u6D41\u6C34\u5417\uFF1F\u6B64\u64CD\u4F5C\u4E0D\u53EF\u64A4\u9500\u3002",
   "txDetail.deleteFailed": "\u5220\u9664\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5",
+  "txDetail.convertOpening": "\u8F6C\u4E3A\u671F\u521D\u4F59\u989D",
+  "txDetail.convertOpeningConfirm": "\u5C06\u8FD9\u7B14\u4F59\u989D\u8C03\u6574\u8F6C\u4E3A\u8D26\u6237\u300C{{account}}\u300D\u7684\u671F\u521D\u4F59\u989D\uFF08{{balance}}\uFF09\uFF1F\n\n\u8FD9\u7B14\u6D41\u6C34\u5C06\u88AB\u79FB\u9664\uFF0C\u4E0D\u518D\u8BA1\u5165\u6536\u652F\u7EDF\u8BA1\uFF1B\u8D26\u6237\u5F53\u524D\u4F59\u989D\u4E0E\u540E\u7EED\u6D41\u6C34\u4E0D\u53D8\u3002",
+  "txDetail.convertOpeningDone": "\u5DF2\u8F6C\u4E3A\u671F\u521D\u4F59\u989D",
+  "txDetail.convertOpeningFailed": "\u8F6C\u6362\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5",
   // KR4/task5: transactionListModal — reused desktop-aligned keys + plugin-specific txList.*
   "common.all": "\u5168\u90E8",
   "common.clear": "\u6E05\u9664",
@@ -4216,8 +4251,9 @@ var zh = {
   "entry.repeatSummary.monthly": "\u6BCF\u6708{{day}}\u65E5",
   "entry.repeatSummary.weekly": "\u6BCF{{day}}",
   "entry.repeatSummary.yearly": "\u6BCF\u5E74{{month}}\u6708{{day}}\u65E5",
-  "entry.repeatSince": "\u81EA {{date}}",
+  "entry.repeatSince": "{{date}} \u8D77",
   "entry.repeatUntil": "\u81F3 {{date}}",
+  "entry.repeatRange": "{{start}} \u2192 {{end}}",
   "entry.ruleNamePlaceholder": "\u5982\uFF1A\u6BCF\u6708\u623F\u79DF",
   "entry.period": "\u5468\u671F",
   "entry.periodValue.monthly": "\u6BCF\u6708",
@@ -4954,6 +4990,10 @@ var en = {
   "txDetail.settlementCopyBlock": "Collect/repay (settlement) transactions can only be duplicated on desktop; not yet supported on mobile.",
   "txDetail.deleteConfirm": "Delete this transaction? This action cannot be undone.",
   "txDetail.deleteFailed": "Delete failed, please try again",
+  "txDetail.convertOpening": "Convert to opening balance",
+  "txDetail.convertOpeningConfirm": 'Convert this balance adjustment into the opening balance of "{{account}}" ({{balance}})?\n\nThis transaction will be removed and excluded from income/expense stats; the account balance and later transactions stay unchanged.',
+  "txDetail.convertOpeningDone": "Converted to opening balance",
+  "txDetail.convertOpeningFailed": "Conversion failed, please try again",
   // KR4/task5: transactionListModal — reused desktop-aligned keys + plugin-specific txList.*
   "common.all": "All",
   "common.clear": "Clear",
@@ -5044,6 +5084,7 @@ var en = {
   "entry.repeatSummary.yearly": "Yearly on {{month}}/{{day}}",
   "entry.repeatSince": "from {{date}}",
   "entry.repeatUntil": "until {{date}}",
+  "entry.repeatRange": "{{start}} \u2192 {{end}}",
   "entry.ruleNamePlaceholder": "e.g. Monthly rent",
   "entry.period": "Period",
   "entry.periodValue.monthly": "Monthly",
@@ -9921,9 +9962,8 @@ function recurringRuleSummary(s, fmtDate) {
   } else {
     rule = t("entry.repeatSummary.yearly", { month: String(s.monthOfYear), day: String(s.dayOfYear) });
   }
-  const parts = [rule, t("entry.repeatSince", { date: fmtDate(s.startDate) })];
-  if (s.endDate) parts.push(t("entry.repeatUntil", { date: fmtDate(s.endDate) }));
-  return parts.join(" \xB7 ");
+  const range = s.endDate ? t("entry.repeatRange", { start: fmtDate(s.startDate), end: fmtDate(s.endDate) }) : t("entry.repeatSince", { date: fmtDate(s.startDate) });
+  return `${rule} \xB7 ${range}`;
 }
 var RecurringEditModal = class extends InstantCloseModal {
   constructor(app, schedule, onOff, onCloseCb, suggestedName) {
@@ -12572,6 +12612,12 @@ var TransactionDetailModal = class extends InstantCloseModal {
       this.addRow(detailEl, t("entry.field.note"), tx.note);
     }
     const btnRow = contentEl.createDiv({ cls: "accounting-detail-buttons" });
+    if (planConvertAdjustToOpeningBalance(this.accounts, this.allTransactions, tx.id, t("seed.category.adjust"))) {
+      const convertRow = contentEl.createDiv({ cls: "accounting-detail-convert-row" });
+      convertRow.createEl("button", { text: t("txDetail.convertOpening"), cls: "accounting-btn-secondary" }).onclick = () => {
+        void this.convertToOpeningBalance();
+      };
+    }
     btnRow.createEl("button", { text: t("common.edit"), cls: "accounting-btn-secondary" }).onclick = () => {
       if (this.isSettlementLoan()) {
         alert(t("txDetail.settlementEditBlock"));
@@ -12634,6 +12680,46 @@ var TransactionDetailModal = class extends InstantCloseModal {
     } catch (err) {
       console.error("\u5220\u9664\u6D41\u6C34\u5931\u8D25:", err);
       this.showError(t("txDetail.deleteFailed"));
+    }
+  }
+  /** 余额调整 → 期初余额：重读最新日志/元数据校验条件 → confirm 说明影响 → 备份 →
+   *  写 openingBalance（updatedAt 刷新）+ 追加 delete 事件（追加式日志，不改历史行）。
+   *  写序：先写 meta 再追加 delete；delete 失败时尽力回滚 meta，避免半完成态。 */
+  async convertToOpeningBalance() {
+    const adjustName = t("seed.category.adjust");
+    try {
+      const [events, meta] = await Promise.all([this.adapter.loadLog(), this.adapter.readMeta()]);
+      const folded = foldEvents(events);
+      const plan = planConvertAdjustToOpeningBalance(meta.accounts, folded, this.state.id, adjustName);
+      const account = plan ? meta.accounts.find((a) => a.id === plan.accountId) : void 0;
+      if (!plan || !account) {
+        new import_obsidian20.Notice(t("txDetail.convertOpeningFailed"));
+        return;
+      }
+      const msg = t("txDetail.convertOpeningConfirm", {
+        account: formatAccountDisplayName(account, this.baseCurrency),
+        balance: formatMoney(plan.openingBalance, account.currency)
+      });
+      if (!confirm(msg)) return;
+      const now = nowISO();
+      const updatedAccounts = meta.accounts.map((a) => a.id === plan.accountId ? { ...a, openingBalance: plan.openingBalance, updatedAt: now } : a);
+      await this.adapter.backup("pre-convert-opening");
+      await this.adapter.writeMeta({ accounts: updatedAccounts, categories: meta.categories });
+      try {
+        await this.adapter.appendEvents([{ op: "delete", targetId: this.state.id, updatedAt: now, source: "manual" }]);
+      } catch (e) {
+        try {
+          await this.adapter.writeMeta({ accounts: meta.accounts, categories: meta.categories });
+        } catch {
+        }
+        throw e;
+      }
+      new import_obsidian20.Notice(t("txDetail.convertOpeningDone"), 2e3);
+      this.close();
+      this.afterDetailChange();
+    } catch (err) {
+      console.error("\u8F6C\u4E3A\u671F\u521D\u4F59\u989D\u5931\u8D25:", err);
+      this.showError(t("txDetail.convertOpeningFailed"));
     }
   }
   directionLabel(d) {
@@ -13447,8 +13533,10 @@ var TransactionListModal = class extends InstantCloseModal {
   }
   async reloadAndRender() {
     try {
-      const events = await this.adapter.loadLog();
+      const [events, meta] = await Promise.all([this.adapter.loadLog(), this.adapter.readMeta()]);
       this.applyEvents(events);
+      this.accounts = meta.accounts;
+      this.categories = meta.categories;
       this.accountById = new Map(this.accounts.map((a) => [a.id, a]));
       this.applyFilter();
       this.render();

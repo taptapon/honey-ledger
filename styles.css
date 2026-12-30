@@ -522,6 +522,13 @@
   text-overflow: ellipsis;
 }
 
+/* 摘要框字号降一档（--font-ui-smaller）：长摘要「每月30日 · 2026-06-27 → 2027-01-01」
+   在移动端窄框内单行完整显示、不截断止日期；不改行高（与日期框同高 --ac-control-h）。
+   前缀 .accounting-entry-modal 压过输入框基础规则的 font-size（(0,2,0) 同级靠后者胜）。 */
+.accounting-entry-modal .accounting-entry-repeat-summary {
+  font-size: var(--font-ui-smaller);
+}
+
 /* 输入框 + 右侧内置按钮一体化（时间行「重复」开关、借贷「对方」＋）：外框沿用
    .accounting-entry-input 的高度/边框/圆角（双类选择器压过其 padding），左侧 main 区
    （日期控件/重复摘要/下拉）占满剩余宽度，右侧按钮是透明胶囊、激活态 accent 实底。 */
@@ -2433,6 +2440,15 @@
   margin-top: 16px;
   justify-content: space-between;
   align-items: center;
+}
+
+/* 余额调整 → 期初余额入口：独立满宽行（5 键并排会挤爆移动端按钮行） */
+.accounting-detail-convert-row {
+  display: flex;
+  margin-top: 12px;
+}
+.accounting-detail-convert-row button {
+  flex: 1 1 auto;
 }
 
 .accounting-detail-buttons .accounting-detail-sheet-close {
