@@ -56,6 +56,9 @@ function accountKindOf(settings, type) {
   if (kind === "asset" || kind === "liability") return kind;
   return kindOfType(type);
 }
+function isOffStatsAccount(a) {
+  return a.excludeFromStats === true;
+}
 var DEFAULT_TYPE_LABEL_PAIRS = [
   ["cash", "\u73B0\u91D1"],
   ["savings", "\u50A8\u84C4"],
@@ -1327,7 +1330,7 @@ function removeGroupTarget(list, mode, key) {
 }
 function computeAccountPlanReport(opts) {
   const { transactions, targets } = opts;
-  const accounts = opts.accounts;
+  const accounts = opts.accounts.filter((a) => !isOffStatsAccount(a));
   const mode = opts.mode ?? DEFAULT_PLAN_GROUPING_MODE;
   const settings = opts.accountTypeSettings;
   const rates = opts.rates ?? {};
@@ -2068,6 +2071,7 @@ function computeNetWorth(transactions, accounts, opts) {
   const receivables = [];
   const payables = [];
   for (const a of accounts) {
+    if (isOffStatsAccount(a)) continue;
     const bal = balances.get(a.id) ?? 0;
     if (a.type === "person") {
       if (bal > 0) {
@@ -2178,11 +2182,23 @@ function inRange(ts2, start, endExclusive) {
   }
   return true;
 }
+function offStatsIds(accounts) {
+  if (!accounts) return null;
+  const ids = accounts.filter(isOffStatsAccount).map((a) => a.id);
+  return ids.length > 0 ? new Set(ids) : null;
+}
+function isOffStatsTx(t2, excluded) {
+  if (!excluded) return false;
+  if (t2.type !== "income" && t2.type !== "expense") return false;
+  return t2.account !== void 0 && excluded.has(t2.account);
+}
 function periodTotals(transactions, start, endExclusive, opts) {
   const base = opts?.base;
+  const excluded = offStatsIds(opts?.accounts);
   let income = 0;
   let expense = 0;
   for (const t2 of transactions) {
+    if (isOffStatsTx(t2, excluded)) continue;
     if (!inRange(t2.ts, start, endExclusive)) continue;
     const amt = base ? txBaseAmount(t2, base) : t2.amount;
     if (t2.type === "income") income += amt;
@@ -2192,10 +2208,12 @@ function periodTotals(transactions, start, endExclusive, opts) {
 }
 function categoryBreakdown(transactions, opts) {
   const { flow, start, end, base } = opts;
+  const excluded = offStatsIds(opts.accounts);
   const byCat = /* @__PURE__ */ new Map();
   let total = 0;
   for (const t2 of transactions) {
     if (t2.type !== flow) continue;
+    if (isOffStatsTx(t2, excluded)) continue;
     if (!inRange(t2.ts, start, end)) continue;
     const cat = t2.category ?? "";
     const amt = base ? txBaseAmount(t2, base) : t2.amount;
@@ -2212,6 +2230,7 @@ function categoryBreakdown(transactions, opts) {
 }
 function monthlyTrend(transactions, startYM, monthsCount, opts) {
   const base = opts?.base;
+  const excluded = offStatsIds(opts?.accounts);
   const parts = startYM.split("-").map(Number);
   const sy = parts[0] ?? 0;
   const sm = parts[1] ?? 1;
@@ -2224,6 +2243,7 @@ function monthlyTrend(transactions, startYM, monthsCount, opts) {
     buckets.push({ bucket: ym, income: 0, expense: 0, surplus: 0 });
   }
   for (const t2 of transactions) {
+    if (isOffStatsTx(t2, excluded)) continue;
     const ym = isoToMonthStr(t2.ts);
     const i = index.get(ym);
     if (i === void 0) continue;
@@ -2242,6 +2262,7 @@ function monthlyTrend(transactions, startYM, monthsCount, opts) {
 }
 function yearlyTrend(transactions, startYear, yearsCount, opts) {
   const base = opts?.base;
+  const excluded = offStatsIds(opts?.accounts);
   const buckets = [];
   const index = /* @__PURE__ */ new Map();
   for (let i = 0; i < yearsCount; i++) {
@@ -2250,6 +2271,7 @@ function yearlyTrend(transactions, startYear, yearsCount, opts) {
     buckets.push({ bucket: y, income: 0, expense: 0, surplus: 0 });
   }
   for (const t2 of transactions) {
+    if (isOffStatsTx(t2, excluded)) continue;
     const i = index.get(isoToYearNum(t2.ts));
     if (i === void 0) continue;
     const b = buckets[i];
@@ -2268,7 +2290,7 @@ function yearlyTrend(transactions, startYear, yearsCount, opts) {
 var RANGE_TREND_MONTHS = 6;
 function rangeTrend(transactions, key, opts) {
   const base = opts?.base;
-  const trendOpts = base != null ? { base } : void 0;
+  const trendOpts = base != null || opts?.accounts ? { base, accounts: opts?.accounts } : void 0;
   const now = /* @__PURE__ */ new Date();
   const cy = now.getFullYear();
   const cm = now.getMonth() + 1;
@@ -3325,7 +3347,9 @@ function applyAccountEdits(existing, edits, now) {
     rateUpdatedAt: nextRate === void 0 ? void 0 : existing.expectedRate === nextRate ? existing.rateUpdatedAt : now,
     maturityDate: edits.maturityDate?.trim() || void 0,
     riskLevel: riskLevelOr(edits.riskLevel),
-    liquidityLevel: liquidityLevelOr(edits.liquidityLevel)
+    liquidityLevel: liquidityLevelOr(edits.liquidityLevel),
+    // 表外开关：全表单替换语义（与 note 同口径），false/缺失 → undefined（字段不落冗余 false）
+    excludeFromStats: edits.excludeFromStats === true ? true : void 0
   };
 }
 function accountNameExists(accounts, name, excludeId) {
@@ -3541,7 +3565,7 @@ function expectedYieldGroupDirection(g) {
   return g.parentItem?.direction ?? g.items[0]?.direction;
 }
 function expectedYieldReport(transactions, accounts, opts) {
-  const visible = accounts.filter((a) => a.active !== false);
+  const visible = accounts.filter((a) => a.active !== false && !isOffStatsAccount(a));
   const native = computeBalances(transactions, visible);
   const balances = opts?.base ? convertBalancesToBase(native, visible, opts.rates ?? {}, opts.base, opts.logger) : native;
   const nameOf = new Map(visible.map((a) => [a.id, a.name]));
@@ -4341,6 +4365,9 @@ var zh = {
   "account.riskLevelNone": "\u65E0",
   "account.field.liquidityLevel": "\u6D41\u52A8\u6027\u7B49\u7EA7",
   "account.liquidityLevelNone": "\u65E0",
+  "account.field.excludeFromStats": "\u8868\u5916\u8D26\u6237",
+  "account.excludeFromStatsOn": "\u5F00\uFF1A\u4E0D\u8BA1\u5165\u8D44\u4EA7\u4E0E\u6536\u652F\u7EDF\u8BA1",
+  "account.excludeFromStatsOff": "\u5173\uFF1A\u6B63\u5E38\u8BA1\u5165\u7EDF\u8BA1",
   "account.parentNoneOption": "\u65E0",
   "account.expectedRatePlaceholder": "\u5982 2.5 = 2.5%",
   "account.rateHint": "\u8D44\u4EA7=\u6536\u76CA\u7387\uFF0C\u8D1F\u503A=\u8D39\u7387",
@@ -4403,6 +4430,7 @@ var zh = {
   "balance.kindDynamic": "\u52A8\u6001",
   "balance.accountOptionsHint": "\u67E5\u770B\u8D26\u6237\u9009\u9879",
   "balance.adjustHint": "\u70B9\u51FB\u8C03\u6574\u4F59\u989D",
+  "balance.offStatsBadge": "\u8868\u5916",
   "balance.searchPlaceholder": "\u641C\u7D22\u8D26\u6237",
   "balance.ariaClearSearch": "\u6E05\u9664\u641C\u7D22",
   "balance.noMatch": "\u6CA1\u6709\u5339\u914D\u7684\u8D26\u6237",
@@ -5172,6 +5200,9 @@ var en = {
   "account.riskLevelNone": "None",
   "account.field.liquidityLevel": "Liquidity level",
   "account.liquidityLevelNone": "None",
+  "account.field.excludeFromStats": "Off-stats",
+  "account.excludeFromStatsOn": "On: excluded from asset totals and reports",
+  "account.excludeFromStatsOff": "Off: included in stats",
   "account.parentNoneOption": "None",
   "account.expectedRatePlaceholder": "e.g. 2.5 = 2.5%",
   "account.rateHint": "Asset = yield, liability = rate",
@@ -5234,6 +5265,7 @@ var en = {
   "balance.kindDynamic": "Dynamic",
   "balance.accountOptionsHint": "View account options",
   "balance.adjustHint": "Tap to adjust balance",
+  "balance.offStatsBadge": "Off-stats",
   "balance.searchPlaceholder": "Search account",
   "balance.ariaClearSearch": "Clear search",
   "balance.noMatch": "No matching accounts",
@@ -7346,6 +7378,8 @@ var AccountPropertiesModal = class extends InstantCloseModal {
   maturityEl;
   riskLevelEl;
   liquidityLevelEl;
+  excludeEl;
+  excludeHintEl;
   creditBlockEl;
   footerEl;
   editing = false;
@@ -7408,6 +7442,12 @@ var AccountPropertiesModal = class extends InstantCloseModal {
     for (const l of LIQUIDITY_LEVELS) {
       this.liquidityLevelEl.createEl("option", { text: l, value: l });
     }
+    const offStatsRow = this.row(t("account.field.excludeFromStats"));
+    this.excludeEl = offStatsRow.createEl("input", { cls: "accounting-adjust-checkbox", attr: { type: "checkbox" } });
+    this.excludeEl.addEventListener("change", () => {
+      this.excludeHintEl.setText(this.excludeEl.checked ? t("account.excludeFromStatsOn") : t("account.excludeFromStatsOff"));
+    });
+    this.excludeHintEl = offStatsRow.createEl("span", { text: "", cls: "accounting-adjust-check-hint" });
     this.creditBlockEl = contentEl.createDiv({ cls: "accounting-credit-block" });
     const clRow = this.row(t("account.field.creditLimit"), this.creditBlockEl);
     this.creditLimitEl = this.input(clRow, "number", "0.01");
@@ -7497,6 +7537,8 @@ var AccountPropertiesModal = class extends InstantCloseModal {
     this.maturityEl.value = a.maturityDate ?? "";
     this.riskLevelEl.value = a.riskLevel ?? "";
     this.liquidityLevelEl.value = a.liquidityLevel ?? "";
+    this.excludeEl.checked = a.excludeFromStats === true;
+    this.excludeHintEl.setText(this.excludeEl.checked ? t("account.excludeFromStatsOn") : t("account.excludeFromStatsOff"));
     this.toggleCredit();
   }
   /** 切换查看/编辑态：禁用或启用所有字段（币种除外——创建后不可变更，始终只读）；标签 chips 仅编辑态显示 */
@@ -7515,7 +7557,8 @@ var AccountPropertiesModal = class extends InstantCloseModal {
       this.rateEl,
       this.maturityEl,
       this.riskLevelEl,
-      this.liquidityLevelEl
+      this.liquidityLevelEl,
+      this.excludeEl
     ];
     for (const el of els) el.disabled = !editable;
     this.currencyEl.disabled = true;
@@ -7575,7 +7618,8 @@ var AccountPropertiesModal = class extends InstantCloseModal {
       expectedRate: this.rateEl.value,
       maturityDate: this.maturityEl.value,
       riskLevel: this.riskLevelEl.value,
-      liquidityLevel: this.liquidityLevelEl.value
+      liquidityLevel: this.liquidityLevelEl.value,
+      excludeFromStats: this.excludeEl.checked
     };
     const updated = applyAccountEdits(this.account, edits, nowISO());
     try {
@@ -7816,6 +7860,8 @@ var AccountCreateModal = class extends InstantCloseModal {
   maturityEl;
   riskLevelEl;
   liquidityLevelEl;
+  excludeEl;
+  excludeHintEl;
   creditBlockEl;
   footerEl;
   rates = {};
@@ -7876,6 +7922,12 @@ var AccountCreateModal = class extends InstantCloseModal {
     for (const l of LIQUIDITY_LEVELS) {
       this.liquidityLevelEl.createEl("option", { text: l, value: l });
     }
+    const offStatsRow = this.row(t("account.field.excludeFromStats"));
+    this.excludeEl = offStatsRow.createEl("input", { cls: "accounting-adjust-checkbox", attr: { type: "checkbox" } });
+    this.excludeHintEl = offStatsRow.createEl("span", { text: t("account.excludeFromStatsOff"), cls: "accounting-adjust-check-hint" });
+    this.excludeEl.addEventListener("change", () => {
+      this.excludeHintEl.setText(this.excludeEl.checked ? t("account.excludeFromStatsOn") : t("account.excludeFromStatsOff"));
+    });
     this.creditBlockEl = contentEl.createDiv({ cls: "accounting-credit-block" });
     const clRow = this.row(t("account.field.creditLimit"), this.creditBlockEl);
     this.creditLimitEl = this.input(clRow, "number", "0.01");
@@ -8015,6 +8067,7 @@ var AccountCreateModal = class extends InstantCloseModal {
       maturityDate: this.maturityEl.value || void 0,
       riskLevel: RISK_LEVELS.includes(this.riskLevelEl.value) ? this.riskLevelEl.value : void 0,
       liquidityLevel: LIQUIDITY_LEVELS.includes(this.liquidityLevelEl.value) ? this.liquidityLevelEl.value : void 0,
+      excludeFromStats: this.excludeEl.checked ? true : void 0,
       active: true,
       createdAt: now,
       updatedAt: now
@@ -9139,6 +9192,7 @@ var BalanceModal = class extends InstantCloseModal {
     const fixedAssets = round2(snap.accounts.reduce((sum2, a) => {
       if (a.type !== "fixed-asset") return sum2;
       if (accountKindOf(this.accountTypeSettings, a.type) !== "asset") return sum2;
+      if (isOffStatsAccount(a)) return sum2;
       return sum2 + (baseBalances.get(a.id) ?? 0);
     }, 0));
     const liquidNetWorth = round2(nw.netWorth - fixedAssets);
@@ -9741,6 +9795,7 @@ var BalanceModal = class extends InstantCloseModal {
     if (parentName) label.createSpan({ text: ` \u2192 ${parentName}`, cls: "accounting-muted" });
     if (a.tag) label.createSpan({ text: ` #${a.tag}`, cls: "accounting-muted" });
     if (a.note) label.createSpan({ text: ` ${a.note}`, cls: "accounting-muted" });
+    if (isOffStatsAccount(a)) label.createEl("span", { text: t("balance.offStatsBadge"), cls: "accounting-merged-name-tag" });
     name.title = t("balance.accountOptionsHint");
     name.onclick = () => this.openAccountActions(a, snap);
     const balance = balances.get(a.id) ?? 0;
@@ -11438,15 +11493,15 @@ var ReportModal = class extends InstantCloseModal {
     const { start, end } = rangeBounds(this.range, earliest);
     this.renderRangeSelector(container);
     if (this.view === "category") {
-      const incomeSlices = categoryBreakdown(this.transactions, { flow: "income", start, end, base: this.baseCurrency });
+      const incomeSlices = categoryBreakdown(this.transactions, { flow: "income", start, end, base: this.baseCurrency, accounts: this.accounts });
       this.renderCategoryBars(container, t("report.incomeCategory"), incomeSlices, "income", this.expandedIncome, earliest);
-      const expenseSlices = categoryBreakdown(this.transactions, { flow: "expense", start, end, base: this.baseCurrency });
+      const expenseSlices = categoryBreakdown(this.transactions, { flow: "expense", start, end, base: this.baseCurrency, accounts: this.accounts });
       this.renderCategoryBars(container, t("report.expenseCategory"), expenseSlices, "expense", this.expandedExpense, earliest);
       return;
     }
-    const totals = periodTotals(this.transactions, start, end, { base: this.baseCurrency });
+    const totals = periodTotals(this.transactions, start, end, { base: this.baseCurrency, accounts: this.accounts });
     this.renderTotals(container, totals, earliest);
-    const { points: trendPoints, gran: trendGran } = rangeTrend(this.transactions, this.range, { base: this.baseCurrency, earliestData: earliest });
+    const { points: trendPoints, gran: trendGran } = rangeTrend(this.transactions, this.range, { base: this.baseCurrency, earliestData: earliest, accounts: this.accounts });
     this.renderTrend(container, trendPoints, trendGran);
     const { points: nwPoints, gran: nwGran } = rangeNetWorthTrend(this.transactions, this.accounts, this.range, { base: this.baseCurrency, rates: this.rates, earliestData: earliest });
     this.renderNetWorthTrend(container, nwPoints, nwGran);

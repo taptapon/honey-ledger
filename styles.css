@@ -5705,6 +5705,23 @@ details[open]>.accounting-collapsible-head::before {
   margin-left: 2px;
 }
 
+/* 表外账户：属性/新建弹窗 checkbox 行（label 左、checkbox+状态提示右） */
+.accounting-adjust-row .accounting-adjust-checkbox {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--interactive-accent);
+}
+.accounting-adjust-row .accounting-adjust-check-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: 6px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  text-align: right;
+}
+
 /* 预估收益组头的「（合）」已排进第二行 .accounting-yield-badges（flex gap 4px 管间距）：
    去行内 margin 防与 gap 叠加；概况页合行仍在行内流式排布，继续用上面的 2px */
 .accounting-yield-badges .accounting-yield-merged {
