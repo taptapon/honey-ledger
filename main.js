@@ -2288,6 +2288,24 @@ function yearlyTrend(transactions, startYear, yearsCount, opts) {
   return buckets;
 }
 var RANGE_TREND_MONTHS = 6;
+function earliestTxMs(transactions) {
+  let min = null;
+  for (const t2 of transactions) {
+    const ms = Date.parse(t2.ts);
+    if (Number.isNaN(ms)) continue;
+    if (min === null || ms < min) min = ms;
+  }
+  return min;
+}
+function bucketEndMs(bucket, gran) {
+  if (gran === "year") return Date.parse(localDateStartISO(Number(bucket) + 1, 1, 1));
+  return Date.parse(localDateStartISO(Number(bucket.slice(0, 4)), Number(bucket.slice(5, 7)) + 1, 1));
+}
+function clipPointsBeforeFirstTx(points, transactions, gran) {
+  const earliest = earliestTxMs(transactions);
+  if (earliest === null) return [...points];
+  return points.filter((p) => bucketEndMs(p.bucket, gran) > earliest);
+}
 function rangeTrend(transactions, key, opts) {
   const base = opts?.base;
   const trendOpts = base != null || opts?.accounts ? { base, accounts: opts?.accounts } : void 0;
@@ -2296,7 +2314,7 @@ function rangeTrend(transactions, key, opts) {
   const cm = now.getMonth() + 1;
   const pad = (x) => String(x).padStart(2, "0");
   if (key === "last6y") {
-    return { points: yearlyTrend(transactions, cy - 5, RANGE_TREND_MONTHS, trendOpts), gran: "year" };
+    return { points: clipPointsBeforeFirstTx(yearlyTrend(transactions, cy - 5, RANGE_TREND_MONTHS, trendOpts), transactions, "year"), gran: "year" };
   }
   const startDate = key === "all" ? opts?.earliestData ?? firstOfMonth() : rangeStartDate(key, opts?.earliestData);
   const startYear = Number(startDate.slice(0, 4));
@@ -2304,16 +2322,16 @@ function rangeTrend(transactions, key, opts) {
   const spanMonths = (cy - startYear) * 12 + (cm - startMonth) + 1;
   if (spanMonths >= 24) {
     const yearCount = Math.max(cy - startYear + 1, 1);
-    return { points: yearlyTrend(transactions, startYear, yearCount, trendOpts), gran: "year" };
+    return { points: clipPointsBeforeFirstTx(yearlyTrend(transactions, startYear, yearCount, trendOpts), transactions, "year"), gran: "year" };
   }
   if (spanMonths < 6) {
     const d = /* @__PURE__ */ new Date();
     d.setMonth(d.getMonth() - (RANGE_TREND_MONTHS - 1));
     const startYM2 = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
-    return { points: monthlyTrend(transactions, startYM2, RANGE_TREND_MONTHS, trendOpts), gran: "month" };
+    return { points: clipPointsBeforeFirstTx(monthlyTrend(transactions, startYM2, RANGE_TREND_MONTHS, trendOpts), transactions, "month"), gran: "month" };
   }
   const startYM = `${startYear}-${pad(startMonth)}`;
-  return { points: monthlyTrend(transactions, startYM, spanMonths, trendOpts), gran: "month" };
+  return { points: clipPointsBeforeFirstTx(monthlyTrend(transactions, startYM, spanMonths, trendOpts), transactions, "month"), gran: "month" };
 }
 function rangeNetWorthTrend(transactions, accounts, key, opts) {
   const base = opts?.base;
@@ -2323,7 +2341,7 @@ function rangeNetWorthTrend(transactions, accounts, key, opts) {
   const cm = now.getMonth() + 1;
   const pad = (x) => String(x).padStart(2, "0");
   if (key === "last6y") {
-    return { points: netWorthYearlySeries(transactions, accounts, cy - 5, RANGE_TREND_MONTHS, seriesOpts), gran: "year" };
+    return { points: clipPointsBeforeFirstTx(netWorthYearlySeries(transactions, accounts, cy - 5, RANGE_TREND_MONTHS, seriesOpts), transactions, "year"), gran: "year" };
   }
   const startDate = key === "all" ? opts?.earliestData ?? firstOfMonth() : rangeStartDate(key, opts?.earliestData);
   const startYear = Number(startDate.slice(0, 4));
@@ -2331,16 +2349,16 @@ function rangeNetWorthTrend(transactions, accounts, key, opts) {
   const spanMonths = (cy - startYear) * 12 + (cm - startMonth) + 1;
   if (spanMonths >= 24) {
     const yearCount = Math.max(cy - startYear + 1, 1);
-    return { points: netWorthYearlySeries(transactions, accounts, startYear, yearCount, seriesOpts), gran: "year" };
+    return { points: clipPointsBeforeFirstTx(netWorthYearlySeries(transactions, accounts, startYear, yearCount, seriesOpts), transactions, "year"), gran: "year" };
   }
   if (spanMonths < 6) {
     const d = /* @__PURE__ */ new Date();
     d.setMonth(d.getMonth() - (RANGE_TREND_MONTHS - 1));
     const startYM2 = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
-    return { points: netWorthSeries(transactions, accounts, startYM2, RANGE_TREND_MONTHS, seriesOpts), gran: "month" };
+    return { points: clipPointsBeforeFirstTx(netWorthSeries(transactions, accounts, startYM2, RANGE_TREND_MONTHS, seriesOpts), transactions, "month"), gran: "month" };
   }
   const startYM = `${startYear}-${pad(startMonth)}`;
-  return { points: netWorthSeries(transactions, accounts, startYM, spanMonths, seriesOpts), gran: "month" };
+  return { points: clipPointsBeforeFirstTx(netWorthSeries(transactions, accounts, startYM, spanMonths, seriesOpts), transactions, "month"), gran: "month" };
 }
 
 // ../../packages/core/src/loanSettle.ts
