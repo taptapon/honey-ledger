@@ -2491,7 +2491,13 @@ var DEFAULT_SEED_LABELS = {
     other: "\u5176\u4ED6",
     salary: "\u5DE5\u8D44\u85AA\u6C34",
     investment: "\u6295\u8D44\u6536\u76CA",
-    refund: "\u9000\u6B3E\u8FD4\u6B3E"
+    refund: "\u9000\u6B3E\u8FD4\u6B3E",
+    medical: "\u533B\u7597",
+    education: "\u6559\u80B2",
+    bonus: "\u5956\u91D1",
+    sideGig: "\u526F\u4E1A\xB7\u517C\u804C",
+    interest: "\u5229\u606F",
+    giftMoney: "\u7EA2\u5305\u793C\u91D1"
   },
   adjustCategory: "\u4F59\u989D\u8C03\u6574",
   sampleAlias: "\u793A\u4F8B\u8D26\u672C",
@@ -2516,6 +2522,38 @@ var DEFAULT_SEED_LABELS = {
   }
 };
 var SAMPLE_ANCHOR = "2026-01-01T00:00:00.000Z";
+function defaultCategories(L) {
+  const c = L.categories;
+  const cat = (flow, name) => ({ id: newCategoryId(), name, flow });
+  const medBlock = c.medical != null || c.education != null ? [
+    ...c.medical != null ? [cat("expense", c.medical)] : [],
+    ...c.education != null ? [cat("expense", c.education)] : []
+  ] : [cat("expense", c.medEdu)];
+  return [
+    cat("expense", c.dining),
+    cat("expense", c.shopping),
+    cat("expense", c.transport),
+    cat("expense", c.home),
+    cat("expense", c.fun),
+    ...medBlock,
+    cat("expense", c.gift),
+    cat("expense", c.misc),
+    cat("expense", c.other),
+    cat("expense", L.adjustCategory),
+    cat("income", c.salary),
+    ...c.bonus != null ? [cat("income", c.bonus)] : [],
+    ...c.sideGig != null ? [cat("income", c.sideGig)] : [],
+    cat("income", c.investment),
+    ...c.interest != null ? [cat("income", c.interest)] : [],
+    ...c.giftMoney != null ? [cat("income", c.giftMoney)] : [],
+    cat("income", c.refund),
+    cat("income", c.other),
+    cat("income", L.adjustCategory)
+  ];
+}
+function seedMedicalLabel(L) {
+  return L.categories.medical ?? L.categories.education ?? L.categories.medEdu;
+}
 var SAMPLE_AMOUNT_CN = {
   openCash: 1e3,
   openSavings: 5e4,
@@ -2593,24 +2631,7 @@ function seedSampleLedger(labels = DEFAULT_SEED_LABELS, baseCurrency = "CNY") {
     acc(personId, L.accounts.person, "person", A.openPerson),
     acc(foreignId, L.accounts.foreign, "savings", A.openForeign, fcur)
   ];
-  const cat = (flow, name) => ({ id: newCategoryId(), name, flow });
-  const categories = [
-    cat("expense", L.categories.dining),
-    cat("expense", L.categories.shopping),
-    cat("expense", L.categories.transport),
-    cat("expense", L.categories.home),
-    cat("expense", L.categories.fun),
-    cat("expense", L.categories.medEdu),
-    cat("expense", L.categories.gift),
-    cat("expense", L.categories.misc),
-    cat("expense", L.categories.other),
-    cat("expense", L.adjustCategory),
-    cat("income", L.categories.salary),
-    cat("income", L.categories.investment),
-    cat("income", L.categories.refund),
-    cat("income", L.categories.other),
-    cat("income", L.adjustCategory)
-  ];
+  const categories = defaultCategories(L);
   const rates = seedDefaultRates(baseCurrency);
   const tx = (id, type, fields) => ({
     op: "upsert",
@@ -2718,7 +2739,7 @@ function seedSampleLedger(labels = DEFAULT_SEED_LABELS, baseCurrency = "CNY") {
       amount: round2(A.pharmacy),
       currency: cur,
       account: cashId,
-      category: L.categories.medEdu,
+      category: seedMedicalLabel(L),
       note: L.sampleNotes.pharmacy
     }),
     // 12. 支出：朋友结婚红包/礼金（人情）
@@ -2790,24 +2811,7 @@ function seedDefaults(labels = DEFAULT_SEED_LABELS, baseCurrency = "CNY") {
     { id: newAccountId(), name: L.accounts.savings, type: "savings", openingBalance: 0, currency: cur, active: true, createdAt: now, updatedAt: now },
     { id: newAccountId(), name: L.accounts.ewallet, type: "ewallet", openingBalance: 0, currency: cur, active: true, createdAt: now, updatedAt: now }
   ];
-  const cat = (flow, name) => ({ id: newCategoryId(), name, flow });
-  const categories = [
-    cat("expense", L.categories.dining),
-    cat("expense", L.categories.shopping),
-    cat("expense", L.categories.transport),
-    cat("expense", L.categories.home),
-    cat("expense", L.categories.fun),
-    cat("expense", L.categories.medEdu),
-    cat("expense", L.categories.gift),
-    cat("expense", L.categories.misc),
-    cat("expense", L.categories.other),
-    cat("expense", L.adjustCategory),
-    cat("income", L.categories.salary),
-    cat("income", L.categories.investment),
-    cat("income", L.categories.refund),
-    cat("income", L.categories.other),
-    cat("income", L.adjustCategory)
-  ];
+  const categories = defaultCategories(L);
   return { accounts, categories, rates: seedDefaultRates(baseCurrency) };
 }
 function validateLedgerName(name, existing) {
@@ -4906,6 +4910,12 @@ var zh = {
   "seed.category.salary": "\u5DE5\u8D44\u85AA\u6C34",
   "seed.category.investment": "\u6295\u8D44\u6536\u76CA",
   "seed.category.refund": "\u9000\u6B3E\u8FD4\u6B3E",
+  "seed.category.medical": "\u533B\u7597",
+  "seed.category.education": "\u6559\u80B2",
+  "seed.category.bonus": "\u5956\u91D1",
+  "seed.category.sideGig": "\u526F\u4E1A\xB7\u517C\u804C",
+  "seed.category.interest": "\u5229\u606F",
+  "seed.category.giftMoney": "\u7EA2\u5305\u793C\u91D1",
   "seed.category.adjust": "\u4F59\u989D\u8C03\u6574",
   "seed.sampleAlias": "\u793A\u4F8B\u8D26\u672C",
   "seed.note.groceries": "\u83DC\u5E02\u573A\u4E70\u83DC",
@@ -5741,6 +5751,12 @@ var en = {
   "seed.category.salary": "Salary",
   "seed.category.investment": "Investment",
   "seed.category.refund": "Refund",
+  "seed.category.medical": "Healthcare",
+  "seed.category.education": "Education",
+  "seed.category.bonus": "Bonus",
+  "seed.category.sideGig": "Side gig",
+  "seed.category.interest": "Interest",
+  "seed.category.giftMoney": "Gift money",
   "seed.category.adjust": "Balance Adjustment",
   "seed.sampleAlias": "Sample Ledger",
   "seed.note.groceries": "Groceries",
@@ -5859,7 +5875,13 @@ function seedLabels() {
       other: t("seed.category.other"),
       salary: t("seed.category.salary"),
       investment: t("seed.category.investment"),
-      refund: t("seed.category.refund")
+      refund: t("seed.category.refund"),
+      medical: t("seed.category.medical"),
+      education: t("seed.category.education"),
+      bonus: t("seed.category.bonus"),
+      sideGig: t("seed.category.sideGig"),
+      interest: t("seed.category.interest"),
+      giftMoney: t("seed.category.giftMoney")
     },
     adjustCategory: t("seed.category.adjust"),
     sampleAlias: t("seed.sampleAlias"),
