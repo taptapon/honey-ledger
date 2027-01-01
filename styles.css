@@ -5694,6 +5694,61 @@ details[open]>.accounting-collapsible-head::before {
   border-bottom: none;
 }
 
+/* 分类图标（2026-12-31 起 Category.icon 自定义）：
+   行首图标即入口（button 重置为裸 emoji，唯一识别靠 aria-label）；
+   新建弹窗迷你行（-lg）与选择器（picker/preview/grid/cell）共用一族。 */
+.accounting-ledger-name .accounting-cat-icon-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin-right: 2px;
+  font: inherit;
+  cursor: pointer;
+}
+.accounting-cat-icon-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.accounting-cat-icon-btn-lg {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--ac-radius-input, 8px);
+  background: var(--background-primary);
+  font-size: 18px;
+  width: 36px;
+  height: 32px;
+  line-height: 1;
+}
+.accounting-cat-icon-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.accounting-icon-picker .accounting-icon-preview {
+  font-size: var(--font-ui-normal);
+  color: var(--text-normal);
+  padding: 6px 0 10px;
+}
+.accounting-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 4px;
+  margin-top: 10px;
+}
+.accounting-icon-cell {
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  padding: 4px 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.accounting-icon-cell:active {
+  background: var(--background-modifier-hover);
+}
+
 /* 合并账户名称后缀「（合）」标注——概况合行（.accounting-merged-name-tag）与预估收益合并组头
    （.accounting-yield-merged）共用一条声明（2026-12-18 用户裁定两页统一为弱化小字）；
    10px muted 组头内嵌弱化（margin-left 替代原 flex gap），间距 2px（用户裁定偏紧） */

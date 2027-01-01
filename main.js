@@ -4141,7 +4141,7 @@ function parseLedgerPasswordMeta(raw) {
 }
 
 // src/main.ts
-var import_obsidian26 = require("obsidian");
+var import_obsidian27 = require("obsidian");
 
 // src/i18n/zh.ts
 var zh = {
@@ -4766,6 +4766,11 @@ var zh = {
   "settings.category.purgeConfirm": "\u5F7B\u5E95\u5220\u9664\u5206\u7C7B\u300C{{name}}\u300D\uFF1F",
   "settings.category.deletedNotice": "\u5DF2\u5220\u9664\u300C{{name}}\u300D",
   "settings.category.createTitle": "\u65B0\u5EFA{{title}}",
+  "settings.category.iconTitle": "\u9009\u62E9\u56FE\u6807 \xB7 {{name}}",
+  "settings.category.iconPlaceholder": "\u7C98\u8D34\u6216\u8F93\u5165 emoji",
+  "settings.category.iconAria": "\u4FEE\u6539\u56FE\u6807",
+  "settings.category.iconPickHint": "\u70B9\u56FE\u6807\u53EF\u81EA\u5B9A\u4E49\uFF0C\u8DF3\u8FC7\u5219\u6309\u540D\u5B57\u81EA\u52A8\u5339\u914D",
+  "settings.category.iconSaveFailed": "\u4FDD\u5B58\u56FE\u6807\u5931\u8D25\uFF1A{{msg}}",
   "settings.category.renameTitle": "\u91CD\u547D\u540D\u5206\u7C7B",
   "settings.category.mergeTitle": "\u5408\u5E76\u5206\u7C7B",
   "settings.category.mergeIntro": "\u5C06\u300C{{name}}\u300D\u7684\u5168\u90E8\u5386\u53F2\u6539\u5199\u5E76\u5165\u76EE\u6807\u5206\u7C7B\uFF0C\u539F\u5206\u7C7B\u5C06\u88AB\u5220\u9664\uFF08\u4E0D\u53EF\u64A4\u9500\uFF09",
@@ -5607,6 +5612,11 @@ var en = {
   "settings.category.purgeConfirm": 'Permanently delete category "{{name}}"?',
   "settings.category.deletedNotice": 'Deleted "{{name}}"',
   "settings.category.createTitle": "New {{title}}",
+  "settings.category.iconTitle": "Pick icon \xB7 {{name}}",
+  "settings.category.iconPlaceholder": "Paste or type an emoji",
+  "settings.category.iconAria": "Edit icon",
+  "settings.category.iconPickHint": "Tap the icon to customize; otherwise matched by name",
+  "settings.category.iconSaveFailed": "Failed to save icon: {{msg}}",
   "settings.category.renameTitle": "Rename category",
   "settings.category.mergeTitle": "Merge category",
   "settings.category.mergeIntro": 'All history of "{{name}}" will be rewritten into the target category; the source category will be deleted (irreversible)',
@@ -9915,7 +9925,13 @@ var CATEGORY_ICONS = {
   \u7A0E\u52A1: "\u{1F9FE}",
   Tax: "\u{1F9FE}",
   \u533B\u7597: "\u{1F3E5}",
-  Medical: "\u{1F3E5}"
+  Medical: "\u{1F3E5}",
+  Healthcare: "\u{1F3E5}",
+  // 2026-A 扩充 seed（2026-12-31 起默认集）
+  \u6559\u80B2: "\u{1F392}",
+  Education: "\u{1F392}",
+  \u516C\u53F8\u4F4F\u5BBF: "\u{1F3E8}",
+  \u516C\u53F8\u5DEE\u65C5: "\u{1F9F3}"
 };
 var INCOME_ICONS = {
   // 收入 seed
@@ -9965,9 +9981,22 @@ var INCOME_ICONS = {
   \u62BC\u91D1\u9000\u8FD8: "\u{1FA99}",
   "Deposit Refund": "\u{1FA99}",
   \u57AB\u4ED8\u6B3E: "\u{1F4B3}",
-  "Advance Payment": "\u{1F4B3}"
+  "Advance Payment": "\u{1F4B3}",
+  // 2026-A 扩充 seed（2026-12-31 起默认集；注意 en 大小写与 i18n 键逐字一致）
+  "\u526F\u4E1A\xB7\u517C\u804C": "\u{1F6E0}\uFE0F",
+  "Side gig": "\u{1F6E0}\uFE0F",
+  \u7EA2\u5305\u793C\u91D1: "\u{1F9E7}",
+  "Gift money": "\u{1F9E7}"
 };
-function categoryIconOf(name, flow) {
+var ICON_MAX_CODEPOINTS = 8;
+function normalizeCategoryIcon(raw) {
+  const custom = raw.trim();
+  if (!custom || [...custom].length > ICON_MAX_CODEPOINTS) return void 0;
+  return custom;
+}
+function categoryIconOf(name, flow, icon) {
+  const custom = icon?.trim();
+  if (custom && [...custom].length <= ICON_MAX_CODEPOINTS) return custom;
   if (flow === "income") {
     const incomeHit = INCOME_ICONS[name];
     if (incomeHit) return incomeHit;
@@ -10933,7 +10962,7 @@ var EntryModal = class extends InstantCloseModal {
     const grid = row.createDiv({ cls: "accounting-entry-cat-grid", attr: fieldKey ? { "data-field": fieldKey } : void 0 });
     for (const c of cats) {
       const cell = grid.createDiv({ cls: "accounting-entry-cat-cell" + (c.name === value ? " is-selected" : "") });
-      cell.createDiv({ cls: "accounting-entry-cat-icon", text: categoryIconOf(c.name, c.flow) });
+      cell.createDiv({ cls: "accounting-entry-cat-icon", text: categoryIconOf(c.name, c.flow, c.icon) });
       cell.createDiv({ cls: "accounting-entry-cat-name", text: c.name });
       cell.onclick = () => {
         const wasSelected = cell.hasClass("is-selected");
@@ -12049,6 +12078,8 @@ var SettingsModal = class extends InstantCloseModal {
   closing = false;
   /** 移动端左右轻扫切顶部设置 tab；onOpen 绑定、onClose 解绑。 */
   swipeTabs;
+  /** 顶部账本切换胶囊（mountLedgerPill 返回）：reattach 就地切账本后摘旧挂新（换新 adapter + 新别名）。 */
+  ledgerPillEl = null;
   /** 是否处于打开态（main.ts 切账本就地 reattach 前判定：关闭后回退到重开）。
    *  ⚠️ 不可叫 isOpen：Obsidian 新版把基类 Modal.isOpen 改为只读访问器，构造函数会赋值
    *  this.isOpen，子类同名 getter-only 访问器会让该赋值抛 TypeError（Modal 挂载前即炸、
@@ -12056,13 +12087,15 @@ var SettingsModal = class extends InstantCloseModal {
   get settingsOpen() {
     return this.opened;
   }
-  /** 切账本就地刷新：重绑 navCtx（底部导航条用新 adapter）+ 各 panel refreshAllPanels 就地刷新数据。
+  /** 切账本就地刷新：重绑 navCtx（底部导航条用新 adapter）+ 各 panel refreshAllPanels 就地刷新数据；
+   *  顶部账本胶囊摘旧挂新（新 adapter 的 activeLedger/别名均为新账本口径）。
    *  不 empty contentEl、不重建 Modal 容器，避免账本列表整页消失再重绘的闪屏。
    *  替代原先「关旧设置页 + new SettingsModal 重开」路径——仅设置页内部切账本走此就地路径。 */
-  reattach(navCtx) {
+  async reattach(navCtx) {
     this.navCtx = navCtx;
     this.mountNavBar();
     this.settingsTab.refreshAllPanels();
+    await this.mountLedgerPill();
   }
   /** 挂底部导航条；「隐藏应用内设置页」开启时不挂（原生设置页按钮 / 内部流程打开的聚焦形态，
    *  关闭走右上角默认 ✕），并打 accounting-nonav 去掉为导航条预留的 52px 底部缓冲。
@@ -12075,12 +12108,26 @@ var SettingsModal = class extends InstantCloseModal {
     }
     renderNavBar(this.modalEl, "settings", this.navCtx, () => this.close());
   }
+  /** 顶部账本切换胶囊：与其它四页同款同位（mountLedgerPill 挂 modalEl、绝对定位与右上角 ✕ 同线）。
+   *  adapter 经 settingsTab.adapterFor() 每次现取（最新 dataSubdir，reattach 后即新账本口径）；
+   *  点选回调走既有 onSwitchLedger（switchLedgerAndReopenSettings：在场 reattach 就地刷新，闭门则重开）。
+   *  幂等：先摘旧胶囊再挂（reattach 重入不叠层）。 */
+  async mountLedgerPill() {
+    this.ledgerPillEl?.remove();
+    this.ledgerPillEl = null;
+    if (!this.onSwitchLedger) return;
+    const adapter = this.settingsTab.adapterFor();
+    const ledgerAlias = await adapter.readActiveLedgerAlias();
+    this.ledgerPillEl = mountLedgerPill(this.modalEl, this.app, adapter, ledgerAlias, (name) => {
+      this.onSwitchLedger?.(name, () => this.close());
+    });
+  }
   /** 在挂载到 DOM 前就预设全屏类与禁用 Obsidian 默认 modal-pop 动画，避免「先上跳再滑入」。 */
   open() {
     presetModalChrome(this.modalEl, this.containerEl);
     super.open();
   }
-  onOpen() {
+  async onOpen() {
     this.opened = true;
     document.querySelectorAll(".modal-container").forEach((c) => {
       if (c !== this.containerEl && c.querySelector(".accounting-settings-modal")) c.remove();
@@ -12103,6 +12150,7 @@ var SettingsModal = class extends InstantCloseModal {
       onNext: () => this.settingsTab.switchTab(1),
       onPrev: () => this.settingsTab.switchTab(-1)
     });
+    await this.mountLedgerPill();
   }
   /** 走 Obsidian 原生关闭：pop 全局 keymap scope（Modal.open 时 push 的 Escape/Tab 捕获）并恢复焦点，
    *  再由基类回调 onClose。默认关闭动画已被 inline animation/transition:none 中和，仍是即时摘除——
@@ -14147,7 +14195,7 @@ var OnboardingModal = class extends InstantCloseModal {
 };
 
 // src/settings.ts
-var import_obsidian25 = require("obsidian");
+var import_obsidian26 = require("obsidian");
 
 // src/rateHistoryModal.ts
 var import_obsidian24 = require("obsidian");
@@ -14201,6 +14249,151 @@ var RateHistoryModal = class extends InstantCloseModal {
   }
 };
 
+// src/iconPickerModal.ts
+var import_obsidian25 = require("obsidian");
+var CATEGORY_ICON_CHOICES = [
+  // 餐饮
+  "\u{1F35C}",
+  "\u{1F35A}",
+  "\u{1F374}",
+  "\u{1F372}",
+  "\u{1F355}",
+  "\u{1F354}",
+  "\u{1F370}",
+  "\u2615",
+  "\u{1F375}",
+  "\u{1F37A}",
+  // 购物
+  "\u{1F6D2}",
+  "\u{1F3F7}\uFE0F",
+  "\u{1F455}",
+  "\u{1F45F}",
+  "\u{1F484}",
+  "\u{1F9F8}",
+  "\u{1F4F1}",
+  "\u{1F4BB}",
+  "\u{1F3AE}",
+  "\u{1F3B2}",
+  // 交通
+  "\u{1F695}",
+  "\u{1F68C}",
+  "\u{1F687}",
+  "\u2708\uFE0F",
+  "\u{1F682}",
+  "\u26FD",
+  "\u{1F6B2}",
+  "\u{1F6F5}",
+  // 居住
+  "\u{1F3E0}",
+  "\u{1F3E1}",
+  "\u{1F6CB}\uFE0F",
+  "\u{1F527}",
+  "\u{1F4A1}",
+  "\u{1F6BF}",
+  "\u{1F9F9}",
+  "\u{1F3D8}\uFE0F",
+  // 娱乐
+  "\u{1F3AC}",
+  "\u{1F3A4}",
+  "\u26BD",
+  "\u{1F3C0}",
+  "\u{1F3A3}",
+  "\u{1F3A2}",
+  // 健康 / 教育
+  "\u{1F3E5}",
+  "\u{1F48A}",
+  "\u{1F9B7}",
+  "\u{1F489}",
+  "\u{1F4AA}",
+  "\u{1F9D8}",
+  "\u{1F4DA}",
+  "\u{1F393}",
+  "\u270F\uFE0F",
+  "\u{1F4DD}",
+  "\u{1F4D6}",
+  "\u{1F392}",
+  // 金钱
+  "\u{1F4B0}",
+  "\u{1F4B5}",
+  "\u{1F4B3}",
+  "\u{1F4C8}",
+  "\u{1F4C9}",
+  "\u{1F3E6}",
+  "\u{1FA99}",
+  "\u{1F4B8}",
+  "\u{1F9E7}",
+  "\u2696\uFE0F",
+  "\u{1F48E}",
+  "\u{1F6E1}\uFE0F",
+  // 人情 / 通用
+  "\u{1F381}",
+  "\u{1F382}",
+  "\u{1F91D}",
+  "\u{1F64F}",
+  "\u{1F431}",
+  "\u{1F436}",
+  "\u{1F331}",
+  "\u{1F4E6}",
+  "\u2B50",
+  "\u{1F525}",
+  "\u{1F4BC}",
+  "\u{1F3DB}\uFE0F"
+];
+var IconPickerModal = class extends InstantCloseModal {
+  constructor(app, flow, categoryName, current, onSave) {
+    super(app);
+    this.flow = flow;
+    this.categoryName = categoryName;
+    this.current = current;
+    this.onSave = onSave;
+  }
+  input;
+  previewEl;
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.modalEl.addClass("accounting-sub-modal");
+    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    contentEl.addClass("accounting-icon-picker");
+    bindEnterToBlur(contentEl);
+    contentEl.createEl("h2", { text: t("settings.category.iconTitle", { name: this.categoryName }) });
+    this.previewEl = contentEl.createDiv({ cls: "accounting-icon-preview" });
+    this.renderPreview(this.current);
+    this.input = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input", attr: { placeholder: t("settings.category.iconPlaceholder") } });
+    this.input.value = this.current ?? "";
+    this.input.addEventListener("input", () => this.renderPreview(normalizeCategoryIcon(this.input.value)));
+    const grid = contentEl.createDiv({ cls: "accounting-icon-grid" });
+    for (const emoji of CATEGORY_ICON_CHOICES) {
+      const cell = grid.createEl("button", { text: emoji, cls: "accounting-icon-cell" });
+      cell.setAttribute("aria-label", emoji);
+      cell.onclick = () => {
+        this.input.value = emoji;
+        this.renderPreview(emoji);
+      };
+    }
+    const actions = contentEl.createDiv("accounting-modal-actions");
+    const clearBtn = actions.createEl("button", { text: t("common.clear"), cls: "accounting-btn-secondary" });
+    clearBtn.onclick = () => void this.finish(void 0);
+    const cancelBtn = actions.createEl("button", { text: t("common.cancel"), cls: "accounting-btn-secondary" });
+    cancelBtn.onclick = () => this.close();
+    const saveBtn = actions.createEl("button", { text: t("common.save"), cls: "accounting-btn-primary" });
+    saveBtn.onclick = () => void this.finish(normalizeCategoryIcon(this.input.value));
+    setTimeout(() => this.input.focus(), 0);
+  }
+  /** 预览：分类名 + 按草稿值解析后的实际显示图标（空值走查表/兜底） */
+  renderPreview(draft) {
+    this.previewEl.setText(`${categoryIconOf(this.categoryName, this.flow, draft)} ${this.categoryName}`);
+  }
+  /** 保存/清除：写 normalized（undefined=清除）→ 关窗 → 回调（先 close 再 await，与其他子弹窗一致） */
+  async finish(icon) {
+    this.close();
+    await this.onSave(icon);
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
 // src/settings.ts
 var FEEDBACK_EMAIL = "honeyledger@163.com";
 function kindOfLabel(type) {
@@ -14240,6 +14433,11 @@ var AccountingSettings = class {
       return new ObsidianDataAdapter(vault2, this.plugin.settings.dataSubdir);
     }
     return this.injectedAdapter;
+  }
+  /** 最新 dataSubdir 的 adapter（公开给 SettingsModal：顶部账本胶囊挂载/reattach 后重挂用）。
+   *  每次调用都重建——就地切账本（reattach 不重建 Modal）后拿到的即新账本口径。 */
+  adapterFor() {
+    return this.currentAdapter();
   }
   /** 把设置页正文渲染进任意容器（全屏「设置」Modal 的 contentEl），幂等（先 empty）。
    *  4 个 panel 一次性渲染进 DOM，靠 `.accounting-settings-panel-active` 切显隐（切 tab 不重渲染、
@@ -14349,7 +14547,7 @@ var AccountingSettings = class {
       try {
         await this.plugin.saveSettings();
       } catch (e) {
-        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+        new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(e) }));
       }
       this.plugin.navCtx(this.currentAdapter()).openSettings();
     };
@@ -14362,9 +14560,9 @@ var AccountingSettings = class {
       this.plugin.settings.autoOpenOnStartup = cb.checked;
       try {
         await this.plugin.saveSettings();
-        new import_obsidian25.Notice(cb.checked ? t("settings.startup.on") : t("settings.startup.off"));
+        new import_obsidian26.Notice(cb.checked ? t("settings.startup.on") : t("settings.startup.off"));
       } catch (e) {
-        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+        new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(e) }));
       }
     };
     const resetActions = bodyEl.createDiv("accounting-ledger-card-actions accounting-general-actions");
@@ -14412,9 +14610,9 @@ var AccountingSettings = class {
     diagExportBtn.onclick = async () => {
       try {
         const path = await exportPluginLog();
-        new import_obsidian25.Notice(`${t("diaglog.exportDone")}: ${path}`);
+        new import_obsidian26.Notice(`${t("diaglog.exportDone")}: ${path}`);
       } catch {
-        new import_obsidian25.Notice(t("diaglog.exportFail"));
+        new import_obsidian26.Notice(t("diaglog.exportFail"));
       }
     };
   }
@@ -14465,11 +14663,11 @@ var AccountingSettings = class {
                 } else {
                   this.plugin.settings.dataSubdir = name;
                   await this.plugin.saveSettings();
-                  new import_obsidian25.Notice(t("settings.ledger.switchedNotice", { alias }));
+                  new import_obsidian26.Notice(t("settings.ledger.switchedNotice", { alias }));
                   void refreshLedgerList();
                 }
               } catch (error) {
-                new import_obsidian25.Notice(t("settings.ledger.switchFailed", { msg: formatError(error) }));
+                new import_obsidian26.Notice(t("settings.ledger.switchFailed", { msg: formatError(error) }));
               }
             };
           }
@@ -14506,14 +14704,14 @@ var AccountingSettings = class {
         } else {
           this.plugin.settings.dataSubdir = name;
           await this.plugin.saveSettings();
-          new import_obsidian25.Notice(t("settings.ledger.createdSwitchedNotice", { alias: alias || ObsidianDataAdapter.formatLedgerName(name) }));
+          new import_obsidian26.Notice(t("settings.ledger.createdSwitchedNotice", { alias: alias || ObsidianDataAdapter.formatLedgerName(name) }));
           await refreshLedgerList();
         }
       });
     };
     refreshLedgerBtn.onclick = async () => {
       await refreshLedgerList();
-      new import_obsidian25.Notice(t("settings.ledger.refreshedNotice"));
+      new import_obsidian26.Notice(t("settings.ledger.refreshedNotice"));
     };
     this.refreshers.push(refreshLedgerList);
     void refreshLedgerList();
@@ -14533,9 +14731,9 @@ var AccountingSettings = class {
     createBackupBtn.onclick = async () => {
       try {
         const backupPath = await this.currentAdapter().backup("manual");
-        new import_obsidian25.Notice(t("settings.backup.createdNotice", { path: backupPath }));
+        new import_obsidian26.Notice(t("settings.backup.createdNotice", { path: backupPath }));
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.backup.createFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.backup.createFailed", { msg: formatError(error) }));
       }
     };
     listBackupBtn.onclick = () => {
@@ -14576,9 +14774,9 @@ var AccountingSettings = class {
       const persist2 = async (next) => {
         try {
           await adapter.writeBackupConfig(next);
-          new import_obsidian25.Notice(t("settings.backup.configSaved"));
+          new import_obsidian26.Notice(t("settings.backup.configSaved"));
         } catch (e) {
-          new import_obsidian25.Notice(t("settings.backup.configSaveFailed", { msg: formatError(e) }));
+          new import_obsidian26.Notice(t("settings.backup.configSaveFailed", { msg: formatError(e) }));
         }
       };
       enableCb.onchange = () => void persist2({ ...cfg, backupEnabled: enableCb.checked });
@@ -14629,24 +14827,24 @@ var AccountingSettings = class {
           const immediate = rebaseRateTable(rates, oldBase, cur, {}, nowISO());
           await adapter.writeBaseCurrency(cur);
           await adapter.writeRates(immediate, "rebase");
-          new import_obsidian25.Notice(t("settings.currency.baseSetRefreshing", { cur }));
+          new import_obsidian26.Notice(t("settings.currency.baseSetRefreshing", { cur }));
           await refresh();
           void (async () => {
             try {
               const url = `https://api.frankfurter.app/latest?from=${cur.toUpperCase()}`;
-              const resp = await (0, import_obsidian25.requestUrl)({ url, method: "GET" });
+              const resp = await (0, import_obsidian26.requestUrl)({ url, method: "GET" });
               const fetched = parseRateResponse(resp.json, cur, nowISO());
               if (!fetched) return;
               await adapter.writeRates(rebaseRateTable(rates, oldBase, cur, fetched, nowISO()), "rebase");
               const cfg = await adapter.readRateConfig().catch(() => ({}));
               await adapter.writeRateConfig({ ...cfg, lastSuccess: nowISO() });
-              new import_obsidian25.Notice(t("settings.currency.baseRefreshed", { cur }));
+              new import_obsidian26.Notice(t("settings.currency.baseRefreshed", { cur }));
               await refresh();
             } catch {
             }
           })();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.currency.setFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.currency.setFailed", { msg: formatError(error) }));
         }
       }
     });
@@ -14751,32 +14949,32 @@ var AccountingSettings = class {
     saveBtn.onclick = async () => {
       const { invalid, duplicates, missingRate, emptyRows, baseRows } = validateRateRows(rows, baseCurrency, usedSet);
       if (emptyRows > 0) {
-        new import_obsidian25.Notice(t("settings.currency.errEmptyRows", { n: emptyRows }), 5e3);
+        new import_obsidian26.Notice(t("settings.currency.errEmptyRows", { n: emptyRows }), 5e3);
         return;
       }
       if (invalid.length > 0) {
-        new import_obsidian25.Notice(t("settings.currency.errInvalid", { list: invalid.join(", ") }), 5e3);
+        new import_obsidian26.Notice(t("settings.currency.errInvalid", { list: invalid.join(", ") }), 5e3);
         return;
       }
       if (baseRows.length > 0) {
-        new import_obsidian25.Notice(t("settings.currency.errBaseRow", { base: baseCurrency }), 5e3);
+        new import_obsidian26.Notice(t("settings.currency.errBaseRow", { base: baseCurrency }), 5e3);
         return;
       }
       if (missingRate.length > 0) {
-        new import_obsidian25.Notice(t("settings.currency.errMissingRate", { list: missingRate.join(", ") }), 5e3);
+        new import_obsidian26.Notice(t("settings.currency.errMissingRate", { list: missingRate.join(", ") }), 5e3);
         return;
       }
       if (duplicates.length > 0) {
-        new import_obsidian25.Notice(t("settings.currency.errDuplicates", { list: duplicates.join(", ") }), 5e3);
+        new import_obsidian26.Notice(t("settings.currency.errDuplicates", { list: duplicates.join(", ") }), 5e3);
         return;
       }
       try {
         await adapter.writeRates(rateRowsToTable(rows, baseCurrency));
-        new import_obsidian25.Notice(t("settings.currency.savedNotice"));
+        new import_obsidian26.Notice(t("settings.currency.savedNotice"));
         setDirty(false);
         await refresh();
       } catch (error) {
-        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(error) }), 5e3);
+        new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(error) }), 5e3);
       }
     };
     const onlineEl = bodyEl.createDiv({ cls: "accounting-currency-online" });
@@ -14803,7 +15001,7 @@ var AccountingSettings = class {
           await adapter.writeRateConfig({ ...cfg, refreshDays: nextDays });
           cfg.refreshDays = nextDays;
         } catch (e) {
-          new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+          new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(e) }));
           val.setText(String(refreshDays));
         }
       };
@@ -14816,7 +15014,7 @@ var AccountingSettings = class {
         try {
           await adapter.writeRateConfig(next);
         } catch (e) {
-          new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(e) }));
+          new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(e) }));
         }
       };
       const onlineActions = btnRow.createDiv({ cls: "accounting-currency-online-actions" });
@@ -14828,25 +15026,25 @@ var AccountingSettings = class {
         btn.setText(t("settings.currency.refreshing"));
         try {
           const url = `https://api.frankfurter.app/latest?from=${baseCurrency.toUpperCase()}`;
-          const resp = await (0, import_obsidian25.requestUrl)({ url, method: "GET" });
+          const resp = await (0, import_obsidian26.requestUrl)({ url, method: "GET" });
           const fetched = parseRateResponse(resp.json, baseCurrency, nowISO());
           if (!fetched) {
-            new import_obsidian25.Notice(t("settings.currency.parseFailed"));
+            new import_obsidian26.Notice(t("settings.currency.parseFailed"));
             return;
           }
           const currentVisible = rows.map((r) => r.currency.trim().toUpperCase()).filter((c) => c && c !== baseCurrency);
           const { merged, updated } = mergeRatesByVisible(rates, fetched, currentVisible);
           if (updated === 0) {
-            new import_obsidian25.Notice(t("settings.currency.noCaredCurrency"));
+            new import_obsidian26.Notice(t("settings.currency.noCaredCurrency"));
             return;
           }
           await adapter.writeRates(merged, "online");
           const next = { ...cfg, lastSuccess: nowISO() };
           await adapter.writeRateConfig(next);
-          new import_obsidian25.Notice(t("settings.currency.refreshedN", { n: updated }));
+          new import_obsidian26.Notice(t("settings.currency.refreshedN", { n: updated }));
           await refresh();
         } catch (e) {
-          new import_obsidian25.Notice(t("settings.currency.refreshFailed", { msg: formatError(e) }));
+          new import_obsidian26.Notice(t("settings.currency.refreshFailed", { msg: formatError(e) }));
         } finally {
           btn.disabled = false;
           btn.setText(t("settings.currency.refreshBtn"));
@@ -14873,7 +15071,7 @@ var AccountingSettings = class {
         const folder = await adapter.createLedger(name, alias || void 0, baseCurrency);
         await onDone(folder, alias);
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.ledger.createFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.ledger.createFailed", { msg: formatError(error) }));
       }
     });
     modal.open();
@@ -14884,10 +15082,10 @@ var AccountingSettings = class {
     const modal = new RenameLedgerAliasModal(this.app, folder, currentAlias, async (alias) => {
       try {
         await adapter.writeLedgerAlias(folder, alias);
-        new import_obsidian25.Notice(t("settings.ledger.aliasUpdated", { alias: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
+        new import_obsidian26.Notice(t("settings.ledger.aliasUpdated", { alias: alias || ObsidianDataAdapter.formatLedgerName(folder) }));
         await onDone();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.ledger.renameFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.ledger.renameFailed", { msg: formatError(error) }));
       }
     });
     modal.open();
@@ -14902,7 +15100,7 @@ var AccountingSettings = class {
         try {
           if (mode === "set") {
             await adapter.writeLedgerPasswordMetaAt(folder, await buildLedgerPasswordMeta(values.new));
-            new import_obsidian25.Notice(t("settings.password.toastSet"));
+            new import_obsidian26.Notice(t("settings.password.toastSet"));
           } else {
             const meta = await adapter.readLedgerPasswordMetaAt(folder);
             if (!meta) return t("settings.password.toastFailed", { msg: "" });
@@ -14911,10 +15109,10 @@ var AccountingSettings = class {
             }
             if (values.new.trim().length === 0) {
               await adapter.writeLedgerPasswordMetaAt(folder, null);
-              new import_obsidian25.Notice(t("settings.password.toastRemoved"));
+              new import_obsidian26.Notice(t("settings.password.toastRemoved"));
             } else {
               await adapter.writeLedgerPasswordMetaAt(folder, await buildLedgerPasswordMeta(values.new));
-              new import_obsidian25.Notice(t("settings.password.toastChanged"));
+              new import_obsidian26.Notice(t("settings.password.toastChanged"));
             }
           }
           await onDone();
@@ -14933,9 +15131,9 @@ var AccountingSettings = class {
     try {
       this.plugin.settings.onboardingCompleted = false;
       await this.plugin.saveSettings();
-      new import_obsidian25.Notice(t("settings.onboarding.resetDone"));
+      new import_obsidian26.Notice(t("settings.onboarding.resetDone"));
     } catch (error) {
-      new import_obsidian25.Notice(t("settings.onboarding.resetFailed", { msg: formatError(error) }));
+      new import_obsidian26.Notice(t("settings.onboarding.resetFailed", { msg: formatError(error) }));
     }
   }
   /** 删除账本：两步 confirm，递归删整目录 */
@@ -14945,10 +15143,10 @@ var AccountingSettings = class {
     const adapter = this.currentAdapter();
     try {
       await adapter.deleteLedger(folder);
-      new import_obsidian25.Notice(t("settings.ledger.deletedNotice", { alias }));
+      new import_obsidian26.Notice(t("settings.ledger.deletedNotice", { alias }));
       await onDone();
     } catch (error) {
-      new import_obsidian25.Notice(t("settings.ledger.deleteFailed", { msg: formatError(error) }));
+      new import_obsidian26.Notice(t("settings.ledger.deleteFailed", { msg: formatError(error) }));
     }
   }
   /** 显示备份列表弹窗 */
@@ -14967,7 +15165,7 @@ var AccountingSettings = class {
       });
       modal.open();
     } catch (error) {
-      new import_obsidian25.Notice(t("settings.backup.loadListFailed", { msg: formatError(error) }));
+      new import_obsidian26.Notice(t("settings.backup.loadListFailed", { msg: formatError(error) }));
     }
   }
   /** 处理恢复备份（两步确认；adapter.restoreBackup 内部自动创建 pre-restore 兜底） */
@@ -14976,9 +15174,9 @@ var AccountingSettings = class {
     if (!confirm(t("settings.backup.restoreConfirm2", { name: backupName }))) return;
     try {
       await adapter.restoreBackup(backupName);
-      new import_obsidian25.Notice(t("settings.backup.restoredNotice", { name: backupName }));
+      new import_obsidian26.Notice(t("settings.backup.restoredNotice", { name: backupName }));
     } catch (error) {
-      new import_obsidian25.Notice(t("settings.backup.restoreFailed", { msg: formatError(error) }));
+      new import_obsidian26.Notice(t("settings.backup.restoreFailed", { msg: formatError(error) }));
     }
   }
   /** 处理删除备份（单步确认） */
@@ -14986,10 +15184,10 @@ var AccountingSettings = class {
     if (!confirm(t("settings.backup.deleteConfirm", { name: backupName }))) return false;
     try {
       await adapter.deleteBackup(backupName);
-      new import_obsidian25.Notice(t("settings.backup.deletedNotice", { name: backupName }));
+      new import_obsidian26.Notice(t("settings.backup.deletedNotice", { name: backupName }));
       return true;
     } catch (error) {
-      new import_obsidian25.Notice(t("settings.backup.deleteFailed", { msg: formatError(error) }));
+      new import_obsidian26.Notice(t("settings.backup.deleteFailed", { msg: formatError(error) }));
       return false;
     }
   }
@@ -15046,7 +15244,7 @@ var AccountingSettings = class {
     };
     refreshBtn.onclick = async () => {
       await refreshRules();
-      new import_obsidian25.Notice(t("settings.recurring.refreshedNotice"));
+      new import_obsidian26.Notice(t("settings.recurring.refreshedNotice"));
     };
     this.refreshers.push(refreshRules);
     void refreshRules();
@@ -15088,7 +15286,7 @@ var AccountingSettings = class {
     const viewBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-switch"
     });
-    (0, import_obsidian25.setIcon)(viewBtn, "eye");
+    (0, import_obsidian26.setIcon)(viewBtn, "eye");
     viewBtn.setAttribute("aria-label", t("settings.recurring.viewTxAria"));
     viewBtn.onclick = () => {
       openList(this.app, adapter, this.plugin.navCtx(adapter), void 0, void 0, rule.id, true);
@@ -15096,22 +15294,22 @@ var AccountingSettings = class {
     const toggleBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-switch"
     });
-    (0, import_obsidian25.setIcon)(toggleBtn, rule.active ? "pause" : "play");
+    (0, import_obsidian26.setIcon)(toggleBtn, rule.active ? "pause" : "play");
     toggleBtn.onclick = async () => {
       try {
         const rules = await adapter.readRecurringRules();
         const updated = rules.map((r) => r.id === rule.id ? { ...r, active: !r.active } : r);
         await adapter.writeRecurringRules(updated);
-        new import_obsidian25.Notice(rule.active ? t("settings.recurring.paused") : t("settings.recurring.enabledNotice"));
+        new import_obsidian26.Notice(rule.active ? t("settings.recurring.paused") : t("settings.recurring.enabledNotice"));
         void refreshRules();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.recurring.toggleFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.recurring.toggleFailed", { msg: formatError(error) }));
       }
     };
     const editBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-rename"
     });
-    (0, import_obsidian25.setIcon)(editBtn, "pencil");
+    (0, import_obsidian26.setIcon)(editBtn, "pencil");
     editBtn.onclick = () => {
       void openEntryRecurring(this.app, this.currentAdapter(), { editing: rule }, () => {
         this.showRecurring();
@@ -15120,16 +15318,16 @@ var AccountingSettings = class {
     const deleteBtn = actionsEl.createEl("button", {
       cls: "accounting-ledger-delete"
     });
-    (0, import_obsidian25.setIcon)(deleteBtn, "trash-2");
+    (0, import_obsidian26.setIcon)(deleteBtn, "trash-2");
     deleteBtn.onclick = async () => {
       if (!confirm(t("settings.recurring.deleteConfirm", { name: rule.name }))) return;
       try {
         const rules = await adapter.readRecurringRules();
         await adapter.writeRecurringRules(rules.filter((r) => r.id !== rule.id));
-        new import_obsidian25.Notice(t("settings.recurring.deletedNotice"));
+        new import_obsidian26.Notice(t("settings.recurring.deletedNotice"));
         void refreshRules();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.recurring.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.recurring.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -15279,16 +15477,16 @@ var AccountingSettings = class {
           new CreateCategoryModal(this.app, "accountTag", t("settings.accountTag.title"), t("settings.accountTag.placeholder"), async (name) => {
             try {
               await this.handleAddAccountTag(name);
-              new import_obsidian25.Notice(t("settings.accountTag.addedNotice", { name }));
+              new import_obsidian26.Notice(t("settings.accountTag.addedNotice", { name }));
               await refreshTags();
             } catch (error) {
-              new import_obsidian25.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
+              new import_obsidian26.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
             }
           }).open();
         };
         refreshBtn.onclick = async () => {
           await refreshTags();
-          new import_obsidian25.Notice(t("settings.category.refreshedNotice", { title: t("settings.accountTag.title") }));
+          new import_obsidian26.Notice(t("settings.category.refreshedNotice", { title: t("settings.accountTag.title") }));
         };
       } catch (error) {
         rootEl.empty();
@@ -15313,10 +15511,10 @@ var AccountingSettings = class {
       new RenameCategoryModal(this.app, pseudo, async (newName) => {
         try {
           const { retagged } = await this.handleRenameAccountTag(row.name, newName);
-          new import_obsidian25.Notice(retagged > 0 ? t("settings.accountTag.renamedNotice", { n: retagged }) : t("settings.category.renamedShort"));
+          new import_obsidian26.Notice(retagged > 0 ? t("settings.accountTag.renamedNotice", { n: retagged }) : t("settings.category.renamedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
         }
       }, t("settings.accountTag.renameTitle")).open();
     };
@@ -15325,7 +15523,7 @@ var AccountingSettings = class {
     mergeBtn.setAttribute("aria-label", t("settings.accountTag.mergeAria"));
     mergeBtn.onclick = () => {
       if (targets.length === 0) {
-        new import_obsidian25.Notice(t("settings.accountTag.mergeNoTargets"));
+        new import_obsidian26.Notice(t("settings.accountTag.mergeNoTargets"));
         return;
       }
       const pseudoTargets = targets.map((r) => ({ id: r.name, name: r.name, flow: "accountTag", ...r.hidden ? { active: false } : {} }));
@@ -15333,10 +15531,10 @@ var AccountingSettings = class {
       new MergeCategoryModal(this.app, pseudo, pseudoTargets, row.usage, async (toName) => {
         try {
           const { retagged } = await this.handleMergeAccountTag(row.name, toName);
-          new import_obsidian25.Notice(retagged > 0 ? t("settings.accountTag.mergedNotice", { n: retagged }) : t("settings.category.mergedShort"));
+          new import_obsidian26.Notice(retagged > 0 ? t("settings.accountTag.mergedNotice", { n: retagged }) : t("settings.category.mergedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
         }
       }, {
         title: t("settings.accountTag.mergeTitle"),
@@ -15353,7 +15551,7 @@ var AccountingSettings = class {
         await this.handleDeleteAccountTag(row);
         await refresh();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -15369,10 +15567,10 @@ var AccountingSettings = class {
     restoreBtn.onclick = async () => {
       try {
         await this.handleRestoreAccountTag(row);
-        new import_obsidian25.Notice(t("settings.category.restoredNotice", { name: row.name }));
+        new import_obsidian26.Notice(t("settings.category.restoredNotice", { name: row.name }));
         await refresh();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
       }
     };
     if (row.usage === 0 && row.id) {
@@ -15383,7 +15581,7 @@ var AccountingSettings = class {
           await this.handleDeleteAccountTag(row);
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
         }
       };
     }
@@ -15425,26 +15623,44 @@ var AccountingSettings = class {
       for (const c of hidden) this.renderHiddenCategoryItem(details, c, refCountOf(c.name), refreshCategories);
     }
     createBtn.onclick = () => {
-      new CreateCategoryModal(this.app, flow, title, placeholder, async (name) => {
+      new CreateCategoryModal(this.app, flow, title, placeholder, async (name, _flow, icon) => {
         try {
-          await this.handleAddCategory(name, flow);
-          new import_obsidian25.Notice(t("settings.category.addedNotice", { name }));
+          await this.handleAddCategory(name, flow, icon);
+          new import_obsidian26.Notice(t("settings.category.addedNotice", { name }));
           await refreshCategories();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.addFailed", { msg: formatError(error) }));
         }
       }).open();
     };
     refreshBtn.onclick = async () => {
       await refreshCategories();
-      new import_obsidian25.Notice(t("settings.category.refreshedNotice", { title }));
+      new import_obsidian26.Notice(t("settings.category.refreshedNotice", { title }));
     };
   }
   /** 可见分类行：重命名 / 合并 / 删除（删除双态：被引用→隐藏，未引用→物理删） */
   renderCategoryItem(containerEl, cat, refCount, allCategories, refresh) {
     const itemEl = containerEl.createDiv("accounting-ledger-item");
     const infoEl = itemEl.createDiv("accounting-ledger-info");
-    infoEl.createEl("div", { text: cat.name, cls: "accounting-ledger-name" });
+    const nameEl = infoEl.createDiv({ cls: "accounting-ledger-name" });
+    const flow = cat.flow;
+    if (flow === "expense" || flow === "income") {
+      const iconBtn = nameEl.createEl("button", { text: categoryIconOf(cat.name, flow, cat.icon), cls: "accounting-cat-icon-btn" });
+      iconBtn.setAttribute("aria-label", t("settings.category.iconAria"));
+      iconBtn.onclick = () => {
+        new IconPickerModal(this.app, flow, cat.name, cat.icon, async (icon) => {
+          try {
+            await this.handleSetCategoryIcon(cat.id, icon);
+            await refresh();
+          } catch (error) {
+            new import_obsidian26.Notice(t("settings.category.iconSaveFailed", { msg: formatError(error) }));
+          }
+        }).open();
+      };
+      nameEl.createEl("span", { text: ` ${cat.name}` });
+    } else {
+      nameEl.setText(`${categoryIconOf(cat.name, cat.flow, cat.icon)} ${cat.name}`);
+    }
     const actionsEl = itemEl.createDiv("accounting-ledger-actions accounting-cat-actions");
     const renameBtn = actionsEl.createEl("button", { text: "\u270E", cls: "accounting-ledger-rename" });
     renameBtn.setAttribute("aria-label", t("settings.category.renameAria"));
@@ -15452,10 +15668,10 @@ var AccountingSettings = class {
       new RenameCategoryModal(this.app, cat, async (newName) => {
         try {
           const { rewritten } = await this.handleRenameCategory(cat.id, newName);
-          new import_obsidian25.Notice(rewritten > 0 ? t("settings.category.renamedNotice", { n: rewritten }) : t("settings.category.renamedShort"));
+          new import_obsidian26.Notice(rewritten > 0 ? t("settings.category.renamedNotice", { n: rewritten }) : t("settings.category.renamedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.renameFailed", { msg: formatError(error) }));
         }
       }).open();
     };
@@ -15464,16 +15680,16 @@ var AccountingSettings = class {
     mergeBtn.setAttribute("aria-label", t("settings.category.mergeAria"));
     mergeBtn.onclick = () => {
       if (targets.length === 0) {
-        new import_obsidian25.Notice(t("settings.category.mergeNoTargets"));
+        new import_obsidian26.Notice(t("settings.category.mergeNoTargets"));
         return;
       }
       new MergeCategoryModal(this.app, cat, targets, refCount, async (toId) => {
         try {
           const { rewritten } = await this.handleMergeCategory(cat.id, toId);
-          new import_obsidian25.Notice(rewritten > 0 ? t("settings.category.mergedNotice", { n: rewritten }) : t("settings.category.mergedShort"));
+          new import_obsidian26.Notice(rewritten > 0 ? t("settings.category.mergedNotice", { n: rewritten }) : t("settings.category.mergedShort"));
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.mergeFailed", { msg: formatError(error) }));
         }
       }).open();
     };
@@ -15484,7 +15700,7 @@ var AccountingSettings = class {
         await this.handleDeleteCategory(cat, refCount);
         await refresh();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
       }
     };
   }
@@ -15492,16 +15708,16 @@ var AccountingSettings = class {
   renderHiddenCategoryItem(containerEl, cat, refCount, refresh) {
     const itemEl = containerEl.createDiv("accounting-ledger-item");
     const infoEl = itemEl.createDiv("accounting-ledger-info");
-    infoEl.createEl("div", { text: cat.name, cls: "accounting-ledger-folder" });
+    infoEl.createEl("div", { text: `${categoryIconOf(cat.name, cat.flow, cat.icon)} ${cat.name}`.trim(), cls: "accounting-ledger-folder" });
     const actionsEl = itemEl.createDiv("accounting-ledger-actions accounting-cat-actions");
     const restoreBtn = actionsEl.createEl("button", { text: t("settings.category.restoreBtn"), cls: "accounting-ledger-restore" });
     restoreBtn.onclick = async () => {
       try {
         await this.handleRestoreCategory(cat);
-        new import_obsidian25.Notice(t("settings.category.restoredNotice", { name: cat.name }));
+        new import_obsidian26.Notice(t("settings.category.restoredNotice", { name: cat.name }));
         await refresh();
       } catch (error) {
-        new import_obsidian25.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("settings.category.restoreFailed", { msg: formatError(error) }));
       }
     };
     if (refCount === 0) {
@@ -15512,16 +15728,24 @@ var AccountingSettings = class {
           await this.handleDeleteCategory(cat, 0);
           await refresh();
         } catch (error) {
-          new import_obsidian25.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
+          new import_obsidian26.Notice(t("settings.category.deleteFailed", { msg: formatError(error) }));
         }
       };
     }
   }
-  /** 新增分类：仅写元数据（与桌面端 add 一致，不做撞名拦截）。 */
-  async handleAddCategory(name, flow) {
+  /** 新增分类：仅写元数据（与桌面端 add 一致，不做撞名拦截）。icon 可选（规范化后非空才落字段）。 */
+  async handleAddCategory(name, flow, icon) {
     const adapter = this.currentAdapter();
     const { accounts, categories } = await adapter.readMeta();
-    const next = [...categories, { id: newCategoryId(), name, flow }];
+    const next = [...categories, { id: newCategoryId(), name, flow, ...icon ? { icon } : {} }];
+    await adapter.writeMeta({ accounts, categories: next });
+  }
+  /** 设置/清除分类自定义图标（元数据就地改；icon=undefined 清除——JSON.stringify 丢 undefined 键，
+   *  字段从 categories.json 消失即回退名字查表）。改名/合并走 core（spread 写回）icon 自然保留。 */
+  async handleSetCategoryIcon(id, icon) {
+    const adapter = this.currentAdapter();
+    const { accounts, categories } = await adapter.readMeta();
+    const next = categories.map((c) => c.id === id ? { ...c, icon } : c);
     await adapter.writeMeta({ accounts, categories: next });
   }
   /** 重命名分类：复用 core planRenameCategory（校验 + 重写规划）。抛错由调用方 Notice。 */
@@ -15556,12 +15780,12 @@ var AccountingSettings = class {
       if (!confirm(t("settings.category.deleteConfirmUsed", { name: cat.name, n: refCount }))) return;
       const next = categories.map((c) => c.id === cat.id ? { ...c, active: false } : c);
       await adapter.writeMeta({ accounts, categories: next });
-      new import_obsidian25.Notice(t("settings.category.hiddenNotice", { name: cat.name }));
+      new import_obsidian26.Notice(t("settings.category.hiddenNotice", { name: cat.name }));
     } else {
       if (!confirm(t("settings.category.purgeConfirm", { name: cat.name }))) return;
       const next = categories.filter((c) => c.id !== cat.id);
       await adapter.writeMeta({ accounts, categories: next });
-      new import_obsidian25.Notice(t("settings.category.deletedNotice", { name: cat.name }));
+      new import_obsidian26.Notice(t("settings.category.deletedNotice", { name: cat.name }));
     }
   }
   /** 恢复隐藏分类：active 置为可见。 */
@@ -15609,7 +15833,7 @@ var AccountingSettings = class {
     const plan = planDeleteAccountTag({ accounts, categories, targets, from: row.name, now: nowISO() });
     await adapter.writeMeta({ accounts: plan.accounts, categories: plan.categories });
     if (plan.targets) await adapter.writeAccountTargets(plan.targets);
-    new import_obsidian25.Notice(row.usage > 0 ? t("settings.accountTag.deletedUsedNotice", { name: row.name, n: plan.retagged }) : t("settings.category.deletedNotice", { name: row.name }));
+    new import_obsidian26.Notice(row.usage > 0 ? t("settings.accountTag.deletedUsedNotice", { name: row.name, n: plan.retagged }) : t("settings.category.deletedNotice", { name: row.name }));
   }
   /** 恢复隐藏标签：active 置为可见（隐藏行必有托管条目）。 */
   async handleRestoreAccountTag(row) {
@@ -15684,7 +15908,7 @@ var AccountingSettings = class {
         if (withBackup) await this.saveAccountTypeDraft(next);
         else await this.currentAdapter().writeAccountTypeSettings(next);
       } catch (error) {
-        new import_obsidian25.Notice(t("entry.saveFailed", { msg: formatError(error) }));
+        new import_obsidian26.Notice(t("entry.saveFailed", { msg: formatError(error) }));
       }
     };
     const renderTypesBody = () => {
@@ -15931,7 +16155,7 @@ var CreateLedgerModal = class extends InstantCloseModal {
   }
   onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     renderCreateLedgerForm(this.contentEl, this.existing, {
       onSubmit: async (name, alias, baseCurrency) => {
         try {
@@ -15960,7 +16184,7 @@ var RenameLedgerAliasModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.ledger.renameAliasTitle") });
     this.input = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -15989,7 +16213,7 @@ var BackupModal = class extends InstantCloseModal {
   }
   onOpen() {
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     this.render();
   }
   onClose() {
@@ -16044,15 +16268,32 @@ var CreateCategoryModal = class extends InstantCloseModal {
   }
   nameInput;
   submitBtn;
+  /** 图标草稿（undefined = 不自定义，走查表/兜底）；仅 expense/income 显示选择入口（accountTag 无图标语义） */
+  icon;
+  iconBtn = null;
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.category.createTitle", { title: this.flowTitle }) });
     this.nameInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
     this.nameInput.placeholder = this.placeholder;
+    const flow = this.flow;
+    if (flow === "expense" || flow === "income") {
+      const iconRow = contentEl.createDiv({ cls: "accounting-cat-icon-row" });
+      this.iconBtn = iconRow.createEl("button", { cls: "accounting-cat-icon-btn accounting-cat-icon-btn-lg" });
+      this.iconBtn.setAttribute("aria-label", t("settings.category.iconAria"));
+      this.iconBtn.onclick = () => {
+        new IconPickerModal(this.app, flow, this.nameInput.value.trim() || this.placeholder, this.icon, (icon) => {
+          this.icon = icon;
+          this.renderIconBtn();
+        }).open();
+      };
+      iconRow.createEl("span", { text: t("settings.category.iconPickHint"), cls: "accounting-cat-icon-hint" });
+      this.renderIconBtn();
+    }
     const actions = contentEl.createDiv("accounting-modal-actions");
     const cancelBtn = actions.createEl("button", { text: t("common.cancel"), cls: "accounting-btn-secondary" });
     cancelBtn.onclick = () => this.close();
@@ -16062,12 +16303,18 @@ var CreateCategoryModal = class extends InstantCloseModal {
       const name = this.nameInput.value.trim();
       if (!name) return;
       this.close();
-      await this.onSubmit(name, this.flow);
+      await this.onSubmit(name, this.flow, this.icon);
     };
     this.nameInput.oninput = () => {
       this.submitBtn.disabled = !this.nameInput.value.trim();
+      this.renderIconBtn();
     };
     setTimeout(() => this.nameInput.focus(), 0);
+  }
+  /** 图标按钮显示 = 按名字草稿 + 图标草稿解析（与保存后实际显示一致） */
+  renderIconBtn() {
+    if (!this.iconBtn) return;
+    this.iconBtn.setText(categoryIconOf(this.nameInput.value.trim(), this.flow, this.icon));
   }
   onClose() {
     this.contentEl.empty();
@@ -16085,7 +16332,7 @@ var RenameCategoryModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: this.title ?? t("settings.category.renameTitle") });
     this.input = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -16127,7 +16374,7 @@ var MergeCategoryModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.createEl("h2", { text: this.opts?.title ?? t("settings.category.mergeTitle") });
     contentEl.createEl("div", {
       text: this.opts?.intro ?? t("settings.category.mergeIntro", { name: this.from.name }),
@@ -16176,7 +16423,7 @@ var RegroupTypeModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     contentEl.createEl("h2", { text: t("settings.accountType.regroupTitle") });
     contentEl.createEl("div", { text: t("settings.accountType.regroupIntro", { label: this.typeLabel }), cls: "accounting-ledger-folder" });
     const list = contentEl.createDiv("accounting-backup-list");
@@ -16217,7 +16464,7 @@ var CreateAccountTypeModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.accountTypes.createTitle") });
     this.labelInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -16259,7 +16506,7 @@ var CreateAccountTypeGroupModal = class extends InstantCloseModal {
     const { contentEl } = this;
     contentEl.empty();
     this.modalEl.addClass("accounting-sub-modal");
-    if (!import_obsidian25.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
+    if (!import_obsidian26.Platform.isMobile) this.modalEl.addClass("accounting-desktop");
     bindEnterToBlur(contentEl);
     contentEl.createEl("h2", { text: t("settings.accountType.createTitle") });
     this.nameInput = contentEl.createEl("input", { type: "text", cls: "accounting-ledger-input" });
@@ -16295,7 +16542,7 @@ var DEFAULT_SETTINGS = {
   accountPlanGroupingMode: {},
   hideInAppSettings: false
 };
-var AccountingPlugin = class extends import_obsidian26.Plugin {
+var AccountingPlugin = class extends import_obsidian27.Plugin {
   settingsTab;
   /** 引导期间的背景设置页（应用主界面）；引导完成后按需刷新/关闭，避免双 Modal 堆叠。 */
   onboardingBackdrop = null;
@@ -16412,11 +16659,11 @@ var AccountingPlugin = class extends import_obsidian26.Plugin {
       const { migrated, failed } = await adapter.migrateLedgerDirs();
       if (migrated.length === 0 && failed.length === 0) return;
       if (migrated.length > 0) {
-        new import_obsidian26.Notice(t("notice.migratedN", { n: migrated.length }));
-        new import_obsidian26.Notice(t("notice.migratedDesktopHint"), 1e4);
+        new import_obsidian27.Notice(t("notice.migratedN", { n: migrated.length }));
+        new import_obsidian27.Notice(t("notice.migratedDesktopHint"), 1e4);
       }
       if (failed.length > 0) {
-        new import_obsidian26.Notice(t("notice.migrateFailed", { n: failed.length, list: failed.join(", ") }));
+        new import_obsidian27.Notice(t("notice.migrateFailed", { n: failed.length, list: failed.join(", ") }));
       }
     } catch (error) {
       console.error("\u81EA\u52A8\u8FC1\u79FB\u8D26\u672C\u5931\u8D25:", error);
@@ -16436,7 +16683,7 @@ var AccountingPlugin = class extends import_obsidian26.Plugin {
     this.settings.dataSubdir = target;
     await this.saveSettings();
     this.settingsTab = new AccountingSettings(this.app, this, new ObsidianDataAdapter(this.app.vault, this.settings.dataSubdir, this));
-    new import_obsidian26.Notice(t("notice.selfHealed", { alias }));
+    new import_obsidian27.Notice(t("notice.selfHealed", { alias }));
   }
   /** 导航上下文：三个目标的打开回调，注入到各 Modal 使其底部导航条可用。public 供设置页「查看」跳转复用。 */
   navCtx(adapter) {
@@ -16500,7 +16747,7 @@ var AccountingPlugin = class extends import_obsidian26.Plugin {
       if (!isRateRefreshDue(cfg, Date.now())) return;
       const baseCurrency = await adapter.readBaseCurrency();
       const url = `https://api.frankfurter.app/latest?from=${baseCurrency.toUpperCase()}`;
-      const resp = await (0, import_obsidian26.requestUrl)({ url, method: "GET" });
+      const resp = await (0, import_obsidian27.requestUrl)({ url, method: "GET" });
       const fetched = parseRateResponse(resp.json, baseCurrency, nowISO());
       if (!fetched) return;
       const rates = await adapter.readRates();
@@ -16648,7 +16895,7 @@ var AccountingPlugin = class extends import_obsidian26.Plugin {
     if (!await this.gateAndSwitch(newSubdir)) return;
     const modal = this.currentSettingsModal;
     if (modal?.settingsOpen) {
-      modal.reattach(this.navCtx(this.adapter()));
+      await modal.reattach(this.navCtx(this.adapter()));
       return;
     }
     this.openSettings(onOpened);
